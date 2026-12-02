@@ -300,6 +300,43 @@ struct CoreDataEnsembleMergeTests {
         #expect(count >= 2)  // the merged parent and the reactive save's parent
     }
 
+    @Test("Sync progress never goes down when a save aborts the merge and it retries")
+    func syncProgressStaysMonotonicAcrossMergeRetry() async throws {
+        context2.performAndWait {
+            NSEntityDescription.insertNewObject(forEntityName: "Parent", into: context2)
+            try! context2.save()
+        }
+        try await ensemble2.sync()
+
+        let delegate = SaveDuringMergeDelegate(coordinator: context1.persistentStoreCoordinator!, savesRemaining: 1)
+        ensemble1.delegate = delegate
+
+        nonisolated(unsafe) var fractions: [(progress: Float, phase: UInt?)] = []
+        let lock = NSLock()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .coreDataEnsembleDidMakeProgressWithActivity,
+            object: ensemble1,
+            queue: nil
+        ) { notif in
+            let progress = notif.userInfo?[EnsembleNotificationKey.progressFraction] as? Float
+            let phase = notif.userInfo?[EnsembleNotificationKey.activityPhase] as? UInt
+            lock.withLock { fractions.append((progress ?? -1, phase)) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        try await ensemble1.sync()
+        #expect(delegate.didSaveDuringMerge)
+        #expect(delegate.shouldSaveCallCount >= 2)  // the merge really ran twice
+
+        let collected = lock.withLock { fractions }
+        let values = collected.map(\.progress)
+        #expect(zip(values, values.dropFirst()).allSatisfy { $0 <= $1 }, "Progress went down: \(values)")
+        #expect(values.last == 1.0)
+        let mergeValues = collected.filter { $0.phase == SyncingPhase.integratingEvents.rawValue }.map(\.progress)
+        #expect(mergeValues.contains { $0 > 0.5 && $0 < 0.7 }, "No progress inside the merge: \(mergeValues)")
+        #expect(mergeValues.allSatisfy { $0 >= 0.5 && $0 <= 0.7 }, "Merge values: \(mergeValues)")
+    }
+
     @Test("Re-integrating unchanged data is a no-op, including ordered relationships and large data")
     func reintegrationOfUnchangedDataIsNoOp() async throws {
         // Ordered relationships and >10 KB binary attributes previously always

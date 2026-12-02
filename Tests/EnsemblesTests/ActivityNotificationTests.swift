@@ -117,6 +117,42 @@ struct ActivityNotificationTests {
         assertActivityNotifications(notifications, expectedActivity: .attaching, expectError: false)
     }
 
+    @Test("Attach progress moves through the store import, only goes up, and ends at 1.0")
+    func attachProgressThroughStoreImport() async throws {
+        nonisolated(unsafe) var fractions: [(progress: Float, phase: UInt?)] = []
+        let lock = NSLock()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .coreDataEnsembleDidMakeProgressWithActivity,
+            object: ensemble,
+            queue: nil
+        ) { notif in
+            let progress = notif.userInfo?[EnsembleNotificationKey.progressFraction] as? Float
+            let phase = notif.userInfo?[EnsembleNotificationKey.activityPhase] as? UInt
+            lock.withLock { fractions.append((progress ?? -1, phase)) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        try await ensemble.attachPersistentStore()
+
+        let collected = lock.withLock { fractions }
+        let values = collected.map(\.progress)
+        #expect(!values.isEmpty)
+        #expect(values.allSatisfy { $0 >= 0 && $0 <= 1 }, "Out of range: \(values)")
+        #expect(zip(values, values.dropFirst()).allSatisfy { $0 <= $1 }, "Progress went down: \(values)")
+        #expect(values.last == 1.0)
+
+        // One notification on entering the import, then one per importer unit
+        // (two per entity), all inside the import's share of attach (0.25 to 0.9).
+        let importPhase = AttachingPhase.importingPersistentStore.rawValue
+        let importValues = collected.filter { $0.phase == importPhase }.map(\.progress)
+        let units = ensemble.managedObjectModel.entities.count * 2
+        #expect(units > 0)
+        #expect(importValues.count == 1 + units, "Import notifications: \(importValues)")
+        #expect(importValues.allSatisfy { $0 >= 0.25 && $0 <= 0.9 }, "Import values: \(importValues)")
+        #expect(importValues.contains { $0 > 0.25 && $0 < 0.9 }, "No progress inside the import: \(importValues)")
+        #expect(importValues.last == 0.9)
+    }
+
     @Test("Attaching with error notifications")
     func attachingWithErrorNotifications() async throws {
         // Remove the cloud directory to cause an error

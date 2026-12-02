@@ -56,6 +56,49 @@ struct TwoWaySyncTests {
         #expect(stack.fetchParent(named: "pure-edited", in: stack.context1) != nil)
     }
 
+    @Test("Sync progress moves through the merge, only goes up, and ends at 1.0")
+    func syncProgressThroughMerge() async throws {
+        try await stack.attachStores()
+        stack.insertParent(name: "progress", in: stack.context1)
+        stack.save(stack.context1)
+        try await stack.syncEnsemble(stack.ensemble1)
+
+        nonisolated(unsafe) var fractions: [(progress: Float, phase: UInt?)] = []
+        let lock = NSLock()
+        let observer = NotificationCenter.default.addObserver(
+            forName: .coreDataEnsembleDidMakeProgressWithActivity,
+            object: stack.ensemble2,
+            queue: nil
+        ) { notif in
+            let progress = notif.userInfo?[EnsembleNotificationKey.progressFraction] as? Float
+            let phase = notif.userInfo?[EnsembleNotificationKey.activityPhase] as? UInt
+            lock.withLock { fractions.append((progress ?? -1, phase)) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        // Device 2 has device 1's event to integrate, so the merge does real work.
+        try await stack.syncEnsemble(stack.ensemble2)
+        #expect(stack.fetchParent(named: "progress", in: stack.context2) != nil)
+
+        let collected = lock.withLock { fractions }
+        let values = collected.map(\.progress)
+        #expect(!values.isEmpty)
+        #expect(values.allSatisfy { $0 >= 0 && $0 <= 1 }, "Out of range: \(values)")
+        #expect(zip(values, values.dropFirst()).allSatisfy { $0 <= $1 }, "Progress went down: \(values)")
+        #expect(values.last == 1.0)
+
+        // One notification on entering the merge, then one per integrator unit
+        // (two per entity), all inside the merge's share of sync (0.5 to 0.7).
+        let mergePhase = SyncingPhase.integratingEvents.rawValue
+        let mergeValues = collected.filter { $0.phase == mergePhase }.map(\.progress)
+        let units = stack.ensemble2.managedObjectModel.entities.count * 2
+        #expect(units > 0)
+        #expect(mergeValues.count == 1 + units, "Merge notifications: \(mergeValues)")
+        #expect(mergeValues.allSatisfy { $0 >= 0.5 && $0 <= 0.7 }, "Merge values: \(mergeValues)")
+        #expect(mergeValues.contains { $0 > 0.5 && $0 < 0.7 }, "No progress inside the merge: \(mergeValues)")
+        #expect(mergeValues.last == 0.7)
+    }
+
     @Test("Update attribute on second device")
     func updateAttributeOnSecondDevice() async throws {
         try await stack.attachStores()
