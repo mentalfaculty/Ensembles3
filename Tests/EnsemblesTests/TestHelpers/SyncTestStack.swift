@@ -11,7 +11,9 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     let context2: NSManagedObjectContext
     let model1: NSManagedObjectModel
     let model2: NSManagedObjectModel
-    let ensemble1: CoreDataEnsemble
+    /// A var only so `reopenEnsemble1()` can stand in for an app relaunch; it is replaced
+    /// only after the old ensemble is dismantled, when no delegate callback can read it.
+    private(set) var ensemble1: CoreDataEnsemble
     let ensemble2: CoreDataEnsemble
 
     let testRootDirectory: String
@@ -28,8 +30,14 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     var shouldSaveBlock: ((CoreDataEnsemble, NSManagedObjectContext, NSManagedObjectContext) -> Void)?
     var shouldFailMerge = false
 
-    override init() {
-        let rootDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("CDESyncTest_\(ProcessInfo.processInfo.globallyUniqueString)")
+    override convenience init() {
+        self.init(rootDirectory: nil)
+    }
+
+    /// `rootDirectory`: where the stores, the cloud folder and the event data go (a fresh
+    /// folder in the temporary directory when nil), e.g. a small disk image a test fills.
+    init(rootDirectory: String?) {
+        let rootDir = rootDirectory ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("CDESyncTest_\(ProcessInfo.processInfo.globallyUniqueString)")
         try! FileManager.default.createDirectory(atPath: rootDir, withIntermediateDirectories: true)
         self.testRootDirectory = rootDir
 
@@ -163,6 +171,26 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     func coreDataEnsemble(_ ensemble: CoreDataEnsemble, shouldSaveMergedChangesIn savingContext: NSManagedObjectContext, reparationContext: NSManagedObjectContext) -> Bool {
         shouldSaveBlock?(ensemble, savingContext, reparationContext)
         return !shouldFailMerge
+    }
+
+    /// Dismantles ensemble 1 and makes a new one for the same store, cloud and event data,
+    /// as an app launch does. Returns the new ensemble, or nil when the initializer gave
+    /// none (ensemble 1 then stays the dismantled one).
+    @discardableResult
+    func reopenEnsemble1() -> CoreDataEnsemble? {
+        ensemble1.dismantle()
+        guard let ens = CoreDataEnsemble(
+            ensembleIdentifier: "com.ensembles.synctest",
+            persistentStoreURL: testStoreURL1,
+            persistentStoreOptions: nil,
+            managedObjectModelURL: testModelURL,
+            managedObjectModel: model1,
+            cloudFileSystem: LocalCloudFileSystem(rootDirectory: cloudRootDir),
+            localDataRootDirectoryURL: URL(fileURLWithPath: eventDataRoot1)
+        ) else { return nil }
+        ens.delegate = self
+        ensemble1 = ens
+        return ens
     }
 
     // MARK: - Attach / Merge / Sync
