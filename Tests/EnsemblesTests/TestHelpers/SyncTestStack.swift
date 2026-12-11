@@ -29,6 +29,8 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     var globalIdentifiersBlock: (([NSManagedObject]) -> [String])?
     var shouldSaveBlock: ((CoreDataEnsemble, NSManagedObjectContext, NSManagedObjectContext) -> Void)?
     var shouldFailMerge = false
+    /// Called after a merge save was merged into the device's context, still inside the merge.
+    var didMergeBlock: ((CoreDataEnsemble) -> Void)?
 
     override convenience init() {
         self.init(rootDirectory: nil)
@@ -149,6 +151,7 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
                 context2.mergeChanges(fromContextDidSave: notif)
             }
         }
+        didMergeBlock?(ensemble)
     }
 
     func coreDataEnsemble(_ ensemble: CoreDataEnsemble, globalIdentifiersForManagedObjects objects: [NSManagedObject]) -> [String] {
