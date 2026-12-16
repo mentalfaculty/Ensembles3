@@ -83,7 +83,12 @@ struct RandomFleetTests {
         var end = ""
     }
 
-    private func runSteps(_ c: Case, fleet: FleetMix) async throws -> Outcome {
+    /// `otherStack` runs the steps on a second pair of devices, for a comparison of two runs.
+    /// `oldLookup` makes both devices look objects up in a merge as versions up to 3.1.5 did.
+    private func runSteps(_ c: Case, fleet: FleetMix, on otherStack: SyncTestStack? = nil, oldLookup: Bool = false) async throws -> Outcome {
+        let stack = otherStack ?? self.stack
+        stack.ensemble1.fetchesMergeObjectsAsUpTo315 = oldLookup
+        stack.ensemble2.fetchesMergeObjectsAsUpTo315 = oldLookup
         var random = SeededRandom(state: UInt64(c.seed) &* 7919)
         let run = FleetRun(stack, fleet: fleet, habit: AppHabit(save: c.seed % 2 == 0 ? .afterMerge : .never, hold: true))
         let pool = ["p0", "p1", "p2", "p3", "p4"]
@@ -172,6 +177,16 @@ struct RandomFleetTests {
         // A kept seed must still hold what it is kept for. A long run takes seeds as they
         // come, and some of those refuse nothing.
         if !Self.isLongRun, c.mix.refusedPercent > 0 { #expect(outcome.refusedMerges > 0, "\(c.testDescription): no merge was refused") }
+    }
+
+    /// The object lookup of a merge changed after 3.1.5, for its time (`MergeObjectLookup`).
+    /// The same run with the old lookup must leave the same data after every step.
+    @Test("A random run gives the same data at every step with the old and the new object lookup", arguments: cases)
+    func sameWithTheOldObjectLookup(_ c: Case) async throws {
+        let new = try await runSteps(c, fleet: .bothNew)
+        let old = try await runSteps(c, fleet: .bothNew, on: SyncTestStack(), oldLookup: true)
+        #expect(new.steps == old.steps, "\(c.testDescription)\nnew:\n\(new.steps.joined(separator: "\n"))\nold:\n\(old.steps.joined(separator: "\n"))")
+        #expect(new.steps.count > 20 && new.refusedMerges == old.refusedMerges)
     }
 
     /// The check of the check: the same run on devices that select events as 3.1.4 did must

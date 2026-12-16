@@ -44,6 +44,57 @@ struct EncryptedCloudFileSystemTests {
         #expect(spy.fileExistsPaths.isEmpty)
     }
 
+    /// The clean-up of a device's own unfinished upload trusts this answer before it
+    /// deletes files, so it must be about the path the wrapper stores.
+    @Test("confirmFileExists asks about the path in the vault: the .cdecrypt path first, then the plain path")
+    func confirmFileExistsAsksEncryptedThenPlain() async throws {
+        let spy = ExistenceSpyFileSystem()
+        let info = try #require(VaultInfo(password: "test"))
+        let encrypted = EncryptedCloudFileSystem(cloudFileSystem: spy, vaultInfo: info)
+        func inVault(_ path: String) -> String { (info.passwordDependentPath as NSString).appendingPathComponent(path) }
+
+        // Stored encrypted: one question, about the encrypted path.
+        await spy.inner.createFile(atPath: inVault("/e/events/a.cdeevent.cdecrypt"), data: Data())
+        #expect(try await encrypted.confirmFileExists(atPath: "/e/events/a.cdeevent").exists)
+        #expect(spy.confirmFileExistsPaths == [inVault("/e/events/a.cdeevent.cdecrypt")])
+
+        // Stored plain in the vault.
+        spy.confirmFileExistsPaths = []
+        await spy.inner.createFile(atPath: inVault("/e/events/b.cdeevent"), data: Data())
+        #expect(try await encrypted.confirmFileExists(atPath: "/e/events/b.cdeevent").exists)
+        #expect(spy.confirmFileExistsPaths == [inVault("/e/events/b.cdeevent.cdecrypt"), inVault("/e/events/b.cdeevent")])
+
+        // Not stored in the vault: both are asked, and the answer is "not there",
+        // also when a file of that name lies outside the vault.
+        spy.confirmFileExistsPaths = []
+        await spy.inner.createFile(atPath: "/e/events/c.cdeevent", data: Data())
+        #expect(!(try await encrypted.confirmFileExists(atPath: "/e/events/c.cdeevent").exists))
+        #expect(spy.confirmFileExistsPaths == [inVault("/e/events/c.cdeevent.cdecrypt"), inVault("/e/events/c.cdeevent")])
+
+        #expect(spy.fileExistsPaths.isEmpty)
+    }
+
+    /// "Not there" lets the clean-up delete files. A check that could not be made must
+    /// stay an error, for either of the two paths.
+    @Test("confirmFileExists throws when the wrapped backend could not be asked, and never answers \"not there\" for it")
+    func confirmFileExistsPassesOnAFailure() async throws {
+        let spy = ExistenceSpyFileSystem()
+        let info = try #require(VaultInfo(password: "test"))
+        let encrypted = EncryptedCloudFileSystem(cloudFileSystem: spy, vaultInfo: info)
+        func inVault(_ path: String) -> String { (info.passwordDependentPath as NSString).appendingPathComponent(path) }
+        await spy.inner.createFile(atPath: inVault("/e/events/a.cdeevent.cdecrypt"), data: Data())
+        await spy.inner.createFile(atPath: inVault("/e/events/b.cdeevent"), data: Data())
+
+        spy.unansweredConfirmationPaths = [inVault("/e/events/a.cdeevent.cdecrypt")]
+        await #expect(throws: URLError.self) { _ = try await encrypted.confirmFileExists(atPath: "/e/events/a.cdeevent") }
+        #expect(spy.confirmFileExistsPaths == [inVault("/e/events/a.cdeevent.cdecrypt")], "a failed check of the encrypted path must not fall through to the plain path")
+
+        spy.confirmFileExistsPaths = []
+        spy.unansweredConfirmationPaths = [inVault("/e/events/b.cdeevent")]
+        await #expect(throws: URLError.self) { _ = try await encrypted.confirmFileExists(atPath: "/e/events/b.cdeevent") }
+        #expect(spy.confirmFileExistsPaths == [inVault("/e/events/b.cdeevent.cdecrypt"), inVault("/e/events/b.cdeevent")])
+    }
+
     // MARK: - FileEncryptor
 
     @Test("Modern encrypt/decrypt round-trip")

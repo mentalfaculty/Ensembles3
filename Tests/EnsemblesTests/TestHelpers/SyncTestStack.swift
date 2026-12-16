@@ -38,7 +38,10 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
 
     /// `rootDirectory`: where the stores, the cloud folder and the event data go (a fresh
     /// folder in the temporary directory when nil), e.g. a small disk image a test fills.
-    init(rootDirectory: String?) {
+    /// `batchSizes`: a merge batch size per entity name, set on this stack's own copy of the
+    /// model. It replaces the sizes the test model has.
+    /// `modifyModel`: any other change to this stack's own copy of the model.
+    init(rootDirectory: String?, batchSizes: [String: Int]? = nil, modifyModel: ((NSManagedObjectModel) -> Void)? = nil) {
         let rootDir = rootDirectory ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("CDESyncTest_\(ProcessInfo.processInfo.globallyUniqueString)")
         try! FileManager.default.createDirectory(atPath: rootDir, withIntermediateDirectories: true)
         self.testRootDirectory = rootDir
@@ -52,7 +55,18 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
         let storeURL1 = URL(fileURLWithPath: storeFile1)
         self.testStoreURL1 = storeURL1
 
-        let m1 = TestModelCache.model(for: modelURL)!
+        var m1 = TestModelCache.model(for: modelURL)!
+        if batchSizes != nil || modifyModel != nil {
+            m1 = m1.copy() as! NSManagedObjectModel
+            if let batchSizes {
+                for entity in m1.entities {
+                    var info = entity.userInfo ?? [:]
+                    info["CDEMigrationBatchSizeKey"] = batchSizes[entity.name!]
+                    entity.userInfo = info
+                }
+            }
+            modifyModel?(m1)
+        }
         self.model1 = m1
         let psc1 = NSPersistentStoreCoordinator(managedObjectModel: m1)
         try! psc1.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: storeURL1, options: nil)

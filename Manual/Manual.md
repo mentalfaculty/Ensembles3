@@ -1005,7 +1005,7 @@ if metrics.isRebaseRecommended {
 }
 ```
 
-`RebaseMetrics` gives you `eventCount`, `objectChangeCount`, `estimatedCompaction` (from 0 to 1, how much a rebase would shrink the event store) and `isRebaseRecommended`, which is the framework's own verdict. You can apply your own thresholds to the first three instead. One thing to know if you do: `estimatedCompaction` measures deletions and superseded updates. A store that only ever inserts scores close to zero however large it grows, so watch `eventCount` too.
+`RebaseMetrics` gives you `eventCount`, `objectChangeCount`, `estimatedCompaction` (from 0 to 1, how much a rebase would shrink the event store) and `isRebaseRecommended`, which is the framework's own verdict. You can apply your own thresholds to the first three instead. One thing to know if you do: `estimatedCompaction` measures deletions and superseded updates. A store that only ever inserts scores close to zero however large it grows, so watch `eventCount` too. `eventCount` includes events that cannot be merged yet, because an earlier event from the same device or a data file is missing. `isRebaseRecommended` leaves those out. If you use your own threshold on `eventCount`, it can stay high after a rebase, so do not force a rebase again and again on that figure alone.
 
 `rebaseMetrics()` takes its turn with attach, sync and detach, so it never reads the event store while a sync is changing it. If a sync is running, it returns when that sync has finished; if that sync is suspended, it waits until the sync has resumed and finished. It throws if the ensemble is not attached.
 
@@ -1368,6 +1368,10 @@ Core Data's "Allows External Storage" option stores large binary data as separat
 
 Pros: Ensembles handles everything automatically. Cons: Most APIs expect file URLs, so you may need to write the data to a temporary file.
 
+Ensembles sends any binary value over 10 KB as a data file, with or without the external storage option. So there is no need to keep a second, inline copy of the same data for sync: a second copy is synced, and held in memory during a merge, a second time.
+
+A merge keeps the objects it changes in memory, with their data, until it saves. If an entity holds large binary values, give it a merge batch size: see *Batched Traversals*.
+
 ### Store Filenames as Strings
 
 The alternative is to manage files yourself. Store the filename as a string attribute, and handle file transfer separately — either through the same `CloudFileSystem` or through your own mechanism.
@@ -1507,17 +1511,30 @@ This is the correct behavior: a device on an older app version shouldn't try to 
 
 ## Batched Traversals
 
-When integrating changes, Ensembles processes entities one at a time. For large stores with thousands of objects per entity, this can use significant memory. Batched traversals let you control the processing order and insert intermediate saves to release memory.
+When merging changes, Ensembles processes entities one at a time, and keeps every object it changes in memory until it saves. By default a merge is one save, so the store never holds part of a merge. For an entity with large objects, or with very many, this can use a lot of memory. A batch size makes the merge save, and free memory, after that many objects of the entity.
 
-Add these keys to an entity's User Info in the model editor:
+Set batch sizes in code, by entity name. For a SwiftData model the entity name is the name of the model class.
+
+```swift
+let configuration = EnsembleContainerConfiguration(
+    mergeBatchSizes: ["Photo": 10, "LogEntry": 5000]
+)
+// or: ensemble.mergeBatchSizes = ["Photo": 10, "LogEntry": 5000]
+```
+
+There is one number per entity, and no number for all entities, because the right number depends on the size of the objects: an entity that holds a large image may need 10, and a small log entry can take 5,000. Set the batch sizes before the first sync. They are local to the device and change nothing in the cloud. The first import of the store, at attach, reads an entity in batches of the same size.
+
+With a Core Data model file you can also add keys to an entity's User Info in the model editor:
 
 - **`CDEMigrationPriorityKey`** — A positive integer. Higher-priority entities are processed first (default 0).
-- **`CDEMigrationBatchSizeKey`** — A positive integer. After this many objects are processed, an intermediate save occurs (default 0 = no batching).
+- **`CDEMigrationBatchSizeKey`** — A positive integer. After this many objects are processed, an intermediate save occurs (default 0 = no batching). For a merge, a value in `mergeBatchSizes` for the entity replaces it, and 0 there turns batching off. The key also sets how many objects go into each part of an event file in the cloud; `mergeBatchSizes` does not change that. If an app that you already ship has this key, leave it as it is, because a changed key changes how an event is split into files. Use `mergeBatchSizes` to change what a merge does.
 
-**Important restrictions for batched entities:**
+**Before you use batch sizes:**
 
-- Don't add relationship validation rules to batched entities — relationships may be incomplete during intermediate saves.
-- Entities processed before a batched entity shouldn't validate relationships to the batched entity.
+- A batch save happens before all relationships are connected. A relationship that must not be empty (not optional; for a to-many relationship, not optional and with a minimum count) can fail validation at that save, and the merge then fails at every sync. This applies to every entity in the model, not only the batched ones, and also when a merge deletes the object that such a relationship points to. Make these relationships optional. Ensembles logs each of them when you set a batch size, or when the ensemble is made if the batch size comes from the model (at the `.warning` logging level; the default level is `.error`). It names them again in an error when a merge save fails validation.
+- If a merge stops after a batch save (the app is stopped, or the merge fails or is cancelled), the store holds part of the merge until a later merge applies the rest.
+- Your merge handler (`didSaveMergeChanges`, or the delegate's `coreDataEnsemble(_:didSaveMergeChangesWith:)`) is called after each batch save, not once per merge. The merge still runs at that time, and the store holds part of it. Do not save from the handler: that is a save during a merge. It stops the merge at the next batch save, and the sync starts the merge again. With a handler that saves at each call, a sync can fail with `saveOccurredDuringMerge` (error 207) again and again (see "When May the App Save?" in the Saving chapter). Do such saves when the sync is complete.
+- An entity with no batch size that has a relationship to a batched entity still loads the related objects whose relationship it changes. If those objects are large, give that entity a batch size too.
 
 The right batch size depends on your entity's object size and will require profiling to find the balance between memory usage and performance.
 
@@ -2036,7 +2053,7 @@ Let me walk through each:
 
 **`fileExists(atPath:)`** — Returns a `FileExistence` value indicating whether a file or directory exists at the given path. Paths are relative to the ensemble's root directory.
 
-There is also one optional method, `confirmFileExists(atPath:)`, whose default implementation simply calls `fileExists(atPath:)`. Ensembles uses it for checks with drastic consequences, such as the per-sync registration check that detects a reset cloud. If your backend answers `fileExists` from a local cache of remote state, implement `confirmFileExists` to ask the server directly; if `fileExists` is already authoritative, ignore it. One caveat for wrapper backends that delegate to another file system: forward `confirmFileExists` to the wrapped backend's `confirmFileExists` explicitly, as the built-in Encrypted and Zip wrappers do — the default cannot see through a wrapper.
+There is also one optional method, `confirmFileExists(atPath:)`, whose default implementation simply calls `fileExists(atPath:)`. Ensembles uses it for checks with drastic consequences, such as the per-sync registration check that detects a reset cloud, and the check that a file missing from a directory listing is really absent before a device removes the files of its own unfinished upload. A file that is not there is an answer, not an error: return `exists == false` for your server's "not found" (such as HTTP 404), and throw only when the server could not be asked or did not answer. If your backend answers `fileExists` from a local cache of remote state, implement `confirmFileExists` to ask the server directly; if `fileExists` is already authoritative, ignore it. One caveat for wrapper backends that delegate to another file system: forward `confirmFileExists` to the wrapped backend's `confirmFileExists` explicitly, as the built-in Encrypted and Zip wrappers do — the default cannot see through a wrapper.
 
 **`createDirectory(atPath:)`** — Creates a directory at the given path. Should be idempotent — creating an existing directory is not an error.
 
@@ -2080,7 +2097,7 @@ public protocol CloudFileSystemSetup: CloudFileSystem {
 }
 ```
 
-`setLocalStoreDirectory(_:discardingExistingCache:)` has a default no-op implementation, so you only need it if your backend caches remote state.
+`setLocalStoreDirectory(_:discardingExistingCache:)` has a default no-op implementation, so you only need it if your backend caches remote state, or if it wraps another file system. A wrapper must forward this call, and the other `CloudFileSystemSetup` methods, to the file system it wraps, as the built-in Encrypted and Zip wrappers do. If it does not, the wrapped backend has nowhere to keep its cache and may fetch its whole listing again at every launch. The compiler does not warn about it, because of the default.
 
 ## Caching Remote State
 
@@ -2344,9 +2361,19 @@ In debug builds, `.trace` is a good choice. In production, the default `.error` 
 
 **Fix:**
 - Trigger a rebase with `sync(options: .forceRebase)` to compact event history.
-- Use batched traversals for entities with many objects.
 - Consider whether all entities need to sync — use `CDEIgnoredKey` for local-only data.
 - Move large binary data to external files managed separately.
+
+Merge batch sizes do not make a sync faster. They lower memory use, at the cost of more saves.
+
+### The App Is Terminated During a Merge
+
+**Cause:** Memory. A merge keeps every object it changes in memory, with its data, until it saves, and by default it saves once. With large binary values, or very many objects, a device with little memory can stop the app (on iOS the crash report is a "jetsam" report that names a per-process memory limit).
+
+**Fix:**
+- Give the large entities a merge batch size, and also the entities that have relationships to them. See *Batched Traversals*.
+- Do not store the same large data in two attributes.
+- If the merge fails with a validation error after you add batch sizes, a relationship that must not be empty was empty at a batch save. Make that relationship optional, or remove the batch sizes. The error that Ensembles logs names the relationships that must not be empty.
 
 ### One Device Is Stale While Others Are Current
 

@@ -422,6 +422,9 @@ final class ExistenceSpyFileSystem: CloudFileSystem, @unchecked Sendable {
     /// staging must be cleared before download rather than relying on overwrite.
     var refusesToOverwriteDownloads = false
 
+    /// The confirmed check throws for these paths: the server could not be asked.
+    var unansweredConfirmationPaths: Set<String> = []
+
     var isConnected: Bool { true }
 
     func fetchUserIdentity() async throws -> sending (any NSObjectProtocol & NSCoding & NSCopying)? {
@@ -443,6 +446,7 @@ final class ExistenceSpyFileSystem: CloudFileSystem, @unchecked Sendable {
 
     func confirmFileExists(atPath path: String) async throws -> FileExistence {
         confirmFileExistsPaths.append(path)
+        if unansweredConfirmationPaths.contains(path) { throw URLError(.notConnectedToInternet) }
         return try await inner.fileExists(atPath: path)
     }
 

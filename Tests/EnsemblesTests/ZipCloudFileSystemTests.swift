@@ -64,6 +64,55 @@ struct ZipCloudFileSystemTests {
         #expect(existence.exists)
     }
 
+    // MARK: - Confirmed existence
+
+    /// The clean-up of a device's own unfinished upload trusts this answer before it
+    /// deletes files, so it must come from the wrapped backend's confirmed check, and
+    /// for the path the wrapper stores.
+    @Test("confirmFileExists asks the wrapped backend's confirmed check: the .cdezip path first, then the plain path")
+    func confirmFileExistsAsksZippedThenPlain() async throws {
+        let spy = ExistenceSpyFileSystem()
+        let zipFS = ZipCloudFileSystem(cloudFileSystem: spy)
+
+        // Stored zipped: one question, about the zipped path.
+        await spy.inner.createFile(atPath: "/e/events/a.cdeevent.cdezip", data: Data())
+        #expect(try await zipFS.confirmFileExists(atPath: "/e/events/a.cdeevent").exists)
+        #expect(spy.confirmFileExistsPaths == ["/e/events/a.cdeevent.cdezip"])
+
+        // Stored plain (the delegate refused compression, or a device with no zip layer wrote it).
+        spy.confirmFileExistsPaths = []
+        await spy.inner.createFile(atPath: "/e/events/b.cdeevent", data: Data())
+        #expect(try await zipFS.confirmFileExists(atPath: "/e/events/b.cdeevent").exists)
+        #expect(spy.confirmFileExistsPaths == ["/e/events/b.cdeevent.cdezip", "/e/events/b.cdeevent"])
+
+        // Not stored: both are asked, and the answer is "not there".
+        spy.confirmFileExistsPaths = []
+        #expect(!(try await zipFS.confirmFileExists(atPath: "/e/events/c.cdeevent").exists))
+        #expect(spy.confirmFileExistsPaths == ["/e/events/c.cdeevent.cdezip", "/e/events/c.cdeevent"])
+
+        // Never the ordinary check, which a backend may answer from a cache.
+        #expect(spy.fileExistsPaths.isEmpty)
+    }
+
+    /// "Not there" lets the clean-up delete files. A check that could not be made must
+    /// stay an error, for either of the two paths.
+    @Test("confirmFileExists throws when the wrapped backend could not be asked, and never answers \"not there\" for it")
+    func confirmFileExistsPassesOnAFailure() async throws {
+        let spy = ExistenceSpyFileSystem()
+        let zipFS = ZipCloudFileSystem(cloudFileSystem: spy)
+        await spy.inner.createFile(atPath: "/e/events/a.cdeevent.cdezip", data: Data())
+        await spy.inner.createFile(atPath: "/e/events/b.cdeevent", data: Data())
+
+        spy.unansweredConfirmationPaths = ["/e/events/a.cdeevent.cdezip"]
+        await #expect(throws: URLError.self) { _ = try await zipFS.confirmFileExists(atPath: "/e/events/a.cdeevent") }
+        #expect(spy.confirmFileExistsPaths == ["/e/events/a.cdeevent.cdezip"], "a failed check of the zipped path must not fall through to the plain path")
+
+        spy.confirmFileExistsPaths = []
+        spy.unansweredConfirmationPaths = ["/e/events/b.cdeevent"]
+        await #expect(throws: URLError.self) { _ = try await zipFS.confirmFileExists(atPath: "/e/events/b.cdeevent") }
+        #expect(spy.confirmFileExistsPaths == ["/e/events/b.cdeevent.cdezip", "/e/events/b.cdeevent"])
+    }
+
     @Test("contentsOfDirectory strips .cdezip extension")
     func contentsStripsExtension() async throws {
         let zipFS = ZipCloudFileSystem(cloudFileSystem: memoryFS)

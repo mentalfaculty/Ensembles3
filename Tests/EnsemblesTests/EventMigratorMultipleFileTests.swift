@@ -13,7 +13,9 @@ struct EventMigratorMultipleFileTests {
 
     init() throws {
         let s = try TestEventStoreSetup(useDiskTestStore: true, loadTestModel: true)
-        let model = s.testModel!
+        // A copy: `setBatchSize` changes the model, and the test model is shared by all tests,
+        // which read it on other threads.
+        let model = s.testModel!.copy() as! NSManagedObjectModel
 
         let modEvent = try s.eventStore.insertEvent(
             uniqueIdentifier: ProcessInfo.processInfo.globallyUniqueString,

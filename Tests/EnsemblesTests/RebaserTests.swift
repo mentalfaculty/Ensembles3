@@ -44,6 +44,115 @@ struct RebaserTests {
         #expect(!should)
     }
 
+    // MARK: - Events that are not integrable
+
+    private static let baselineCount: GlobalCount = 7000
+
+    /// A baseline of this store that does not know store "old".
+    private func addBaselineForStrandedTests() throws {
+        try setup.addEvents(type: .baseline, storeId: setup.persistentStoreIdentifier, globalCounts: [Self.baselineCount], revisions: [10])
+    }
+
+    /// Events of a store that the baseline does not name. They are not integrable,
+    /// whatever revision they start at.
+    private func addStrandedEvents(_ count: Int) throws {
+        try setup.addEvents(type: .save, storeId: "old", globalCounts: (1...count).map { GlobalCount(4000 + $0) }, revisions: (1...count).map { RevisionNumber($0) })
+    }
+
+    private func addOwnEvents(_ range: ClosedRange<Int>) throws {
+        try setup.addEvents(type: .save, storeId: setup.persistentStoreIdentifier, globalCounts: range.map { Self.baselineCount + GlobalCount($0) }, revisions: range.map { RevisionNumber(10 + $0) })
+    }
+
+    /// A customer's cloud held 150 such events. They kept the count over the limit, so
+    /// every launch rebased and uploaded a new baseline of 41 files.
+    @Test("Events that are not integrable do not force a rebase at every launch")
+    func strandedEventsDoNotForceRebase() throws {
+        try addBaselineForStrandedTests()
+        try addStrandedEvents(200)
+
+        for launch in 1...5 {
+            try addOwnEvents(launch...launch)
+            #expect(try !rebaser.shouldRebase())
+            #expect(try !rebaser.metrics().isRebaseRecommended)
+        }
+
+        // The reported figure still counts every event, and none was deleted.
+        #expect(try rebaser.metrics().eventCount == 206)
+    }
+
+    /// The other way to be stranded: the baseline knows the store up to revision 5,
+    /// revisions 6 and 7 never arrived, and 8 onwards did.
+    @Test("Events after a hole in their store's history do not force a rebase")
+    func eventsAfterHoleDoNotForceRebase() throws {
+        try addBaselineForStrandedTests()
+        let baseline = try #require(try setup.fetchBaseline())
+        try setup.eventStore.insertRevision(persistentStoreIdentifier: "old", revisionNumber: 5, eventId: baseline.id, isEventRevision: false)
+        try setup.addEvents(type: .save, storeId: "old", globalCounts: (8...207).map { GlobalCount(4000 + $0) }, revisions: (8...207).map { RevisionNumber($0) })
+        // This device's own event knows "old" up to 5, as its baseline does.
+        let own = try setup.addEvents(type: .save, storeId: setup.persistentStoreIdentifier, globalCounts: [Self.baselineCount + 1], revisions: [11])
+        try setup.eventStore.insertRevision(persistentStoreIdentifier: "old", revisionNumber: 5, eventId: own[0].id, isEventRevision: false)
+        #expect(try !rebaser.shouldRebase())
+
+        // The missing two arrive: the same events count again.
+        try setup.addEvents(type: .save, storeId: "old", globalCounts: [4006, 4007], revisions: [6, 7])
+        #expect(try rebaser.shouldRebase())
+    }
+
+    @Test("Events that wait for a data file do not force a rebase")
+    func eventsWaitingForDataFileDoNotForceRebase() throws {
+        try addBaselineForStrandedTests()
+        try addOwnEvents(1...150)
+        #expect(try rebaser.shouldRebase())
+
+        // The first event now needs a file this device does not have, and the rest follow it.
+        let first = try #require(try setup.eventStore.fetchNonBaselineEvents().first)
+        let globalId = try setup.eventStore.insertGlobalIdentifier(globalIdentifier: "waiting", nameOfEntity: "Parent")
+        let change = PropertyChangeValue(type: .attribute, propertyName: "data")
+        change.filename = "missing-file"
+        let object = try setup.eventStore.insertObjectChange(type: .insert, nameOfEntity: "Parent", eventId: first.id, globalIdentifierId: globalId.id, propertyChanges: [change.toStoredPropertyChange()])
+        try setup.eventStore.syncDataFiles(forObjectChangeId: object.id, propertyChanges: object.propertyChangeValues)
+        #expect(try !rebaser.shouldRebase())
+    }
+
+    @Test("Events that can be folded still force a rebase", arguments: [0, 200])
+    func foldableEventsStillForceRebase(strandedCount: Int) throws {
+        try addBaselineForStrandedTests()
+        if strandedCount > 0 { try addStrandedEvents(strandedCount) }
+        try addOwnEvents(1...150)
+
+        #expect(try rebaser.shouldRebase())
+        try rebaser.rebase()
+        try rebaser.deleteEventsPrecedingBaseline()
+
+        #expect(try setup.fetchBaseline()!.globalCount > Self.baselineCount)
+        #expect(try !rebaser.shouldRebase(), "one rebase is enough")
+        let remainingStranded = try setup.eventStore.fetchNonBaselineEvents(forPersistentStoreIdentifier: "old", sinceRevisionNumber: -1).count
+        #expect(remainingStranded == strandedCount, "stranded events are kept")
+    }
+
+    @Test("One event under the limit does not force a rebase by count alone")
+    func limitIsUnchanged() throws {
+        try addBaselineForStrandedTests()
+        try addOwnEvents(1...99)
+        // Baseline + 99 = 100, not over the suggesting limit of 100.
+        #expect(try !rebaser.metrics().isRebaseRecommended)
+        try addOwnEvents(100...100)
+        #expect(try rebaser.metrics().isRebaseRecommended)
+    }
+
+    @Test("An event of an unknown model version leaves the decision to the full count, as before")
+    func unknownModelVersionKeepsFullCount() throws {
+        let ensemble = TestEnsemble()
+        ensemble.managedObjectModels = [NSManagedObjectModel()]
+        let rebaser = Rebaser(eventStore: setup.eventStore, ensemble: ensemble)
+        try addBaselineForStrandedTests()
+        try addOwnEvents(1...150)
+        let newest = try setup.eventStore.fetchNonBaselineEvents().last!
+        try setup.eventStore.updateEventModelVersion(id: newest.id, modelVersion: "md5-nomatch", modelVersionIdentifier: "x")
+
+        #expect(try rebaser.shouldRebase())
+    }
+
     // MARK: - Rebase
 
     @Test("Rebasing empty event store does not generate baseline")
@@ -91,6 +200,63 @@ struct RebaserTests {
         let baselineGlobalCount = rebasedBaseline.globalCount
         #expect(baselineGlobalCount > 10)
         #expect(baselineGlobalCount < 30)
+    }
+
+    /// Rebases the same events as `globalCountOfNewBaseline` and returns the
+    /// "model was nil" error lines the rebase logged, and the new baseline's count.
+    private func rebaseCapturingModelNilWarnings(ensemble: TestEnsemble?) throws -> (warnings: [String], baselineGlobalCount: GlobalCount) {
+        let rebaser = Rebaser(eventStore: setup.eventStore, ensemble: ensemble)
+        let baselines = try setup.addEvents(type: .baseline, storeId: setup.persistentStoreIdentifier, globalCounts: [10], revisions: [110])
+        try setup.addEvents(type: .save, storeId: setup.persistentStoreIdentifier, globalCounts: [20, 21], revisions: [111, 112])
+        try setup.eventStore.insertRevision(persistentStoreIdentifier: "123", revisionNumber: 1, eventId: baselines.last!.id, isEventRevision: false)
+        try setup.addEvents(type: .save, storeId: "123", globalCounts: [16, 30], revisions: [2, 3])
+
+        let captured = CapturedLogLines()
+        try LogCapture.$observer.withValue({ message, level in
+            if level == .error, message.contains("model in RevisionManager was nil") { captured.append(message) }
+        }) {
+            try rebaser.rebase()
+        }
+        return (captured.lines, try setup.fetchBaseline()!.globalCount)
+    }
+
+    @Test("A rebase with a model logs no 'model was nil' error")
+    func rebaseWithModelLogsNoModelNilError() throws {
+        let ensemble = TestEnsemble()
+        ensemble.managedObjectModels = [NSManagedObjectModel()]
+        let result = try rebaseCapturingModelNilWarnings(ensemble: ensemble)
+        #expect(result.warnings.isEmpty)
+        // Same cut as without a model: the baseline count is unchanged by the fix.
+        #expect(result.baselineGlobalCount > 10)
+        #expect(result.baselineGlobalCount < 30)
+    }
+
+    @Test("The cut ignores an event of an unknown model version, as in Ensembles 2")
+    func cutIgnoresUnknownModelVersion() throws {
+        // Pins the deliberate choice in globalCountForNewBaseline: no model checks
+        // there. With checks, this event would make the cut 0 and nothing would rebase.
+        let ensemble = TestEnsemble()
+        ensemble.managedObjectModels = [NSManagedObjectModel()]
+        let rebaser = Rebaser(eventStore: setup.eventStore, ensemble: ensemble)
+        let baselines = try setup.addEvents(type: .baseline, storeId: setup.persistentStoreIdentifier, globalCounts: [10], revisions: [110])
+        try setup.addEvents(type: .save, storeId: setup.persistentStoreIdentifier, globalCounts: [20, 21], revisions: [111, 112])
+        try setup.eventStore.insertRevision(persistentStoreIdentifier: "123", revisionNumber: 1, eventId: baselines.last!.id, isEventRevision: false)
+        let others = try setup.addEvents(type: .save, storeId: "123", globalCounts: [16, 30], revisions: [2, 3])
+        try setup.eventStore.updateEventModelVersion(id: others.last!.id, modelVersion: "md5-nomatch", modelVersionIdentifier: "x")
+
+        try rebaser.rebase()
+
+        let count = try setup.fetchBaseline()!.globalCount
+        #expect(count > 10)
+        #expect(count < 30)
+    }
+
+    /// Checks the log capture itself, so `rebaseWithModelLogsNoModelNilError` cannot
+    /// pass because nothing was captured. It passes with or without the fix (the merge step logs too).
+    @Test("Control: a rebase with no ensemble does log 'model was nil'")
+    func rebaseWithoutEnsembleLogsModelNilError() throws {
+        let result = try rebaseCapturingModelNilWarnings(ensemble: nil)
+        #expect(!result.warnings.isEmpty)
     }
 
     @Test("Deleting redundant events")
@@ -367,5 +533,21 @@ struct RebaserTests {
 
         try setup.eventStore.removeUnreferencedDataFiles()
         #expect(setup.eventStore.data(forFile: filename) != nil)
+    }
+}
+
+/// Collects log lines from `LogCapture.observer`, which may be called on any thread.
+private final class CapturedLogLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+
+    func append(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        storage.append(line)
+    }
+
+    var lines: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return storage
     }
 }

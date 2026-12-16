@@ -141,6 +141,28 @@ struct SwiftDataTests {
         #endif
     }
 
+    @Test("The SwiftData container passes merge batch sizes to the ensemble")
+    @MainActor
+    func containerPassesMergeBatchSizes() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "SwiftDataBatchTest_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configuration = EnsembleContainerConfiguration(autoSyncPolicy: .manual, mergeBatchSizes: ["Item": 25], localDataRootDirectoryURL: tempDir)
+        let container = try #require(SwiftDataEnsembleContainer(
+            name: "BatchTest",
+            storeURL: tempDir.appending(path: "store.sqlite"),
+            modelTypes: [Item.self],
+            cloudFileSystem: MemoryCloudFileSystem(),
+            configuration: configuration
+        ))
+        defer { container.ensemble.coreDataEnsemble.dismantle() }
+        let ensemble = container.ensemble.coreDataEnsemble
+        #expect(ensemble.mergeBatchSizes == ["Item": 25])
+        #expect(ensemble.managedObjectModel.entitiesByName["Item"] != nil)
+    }
+
     @Test("RevisionManager returns true when both URL and models are nil")
     func revisionManagerNilGuard() throws {
         let tempDir = FileManager.default.temporaryDirectory

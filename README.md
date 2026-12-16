@@ -150,6 +150,8 @@ Conflicts are resolved at the attribute level. Causal ordering decides the winne
 
 When those defaults aren't right for your model, the delegate hands you the merged changes before they are committed: inspect them, repair them in a reparation context (repairs sync to all peers as new events), or veto the save entirely. See [Conflict Resolution](https://mentalfaculty.github.io/Ensembles3/Ensembles/documentation/ensembles/conflictresolution) for the full story.
 
+A merge is one save by default, so the store never holds part of a merge. For a store with large objects, or very many, `mergeBatchSizes` (on the ensemble and on the container configuration) saves a merge in batches for the entities you name, which lowers memory use. A batch save has conditions for relationships that are not optional; read "Batched Traversals" in the Manual before you set one.
+
 ### Lifecycle API
 
 - **Delegate** — Implement `CoreDataEnsembleDelegate` to merge save notifications into your main context, handle forced detaches, provide global identifiers for deduplication, and repair data before merge saves.
@@ -337,7 +339,7 @@ See each backend's class documentation for detailed setup instructions and code 
 
 ## Custom Cloud Backends
 
-Any storage that can hold files at paths can serve as a backend. Implement the `CloudFileSystem` protocol — just 8 methods covering connection, file existence, directory listing, upload, download, and deletion (plus one optional server-confirmed existence check for backends that cache remote listings). See the DocC documentation for a full guide and reference implementations.
+Any storage that can hold files at paths can serve as a backend. Implement the `CloudFileSystem` protocol — just 8 methods covering connection, file existence, directory listing, upload, download, and deletion (plus one optional server-confirmed existence check for backends that cache remote listings; it must answer "not there" for an absent file, and throw only when the server could not be asked). See the DocC documentation for a full guide and reference implementations.
 
 ## Backward Compatibility
 
