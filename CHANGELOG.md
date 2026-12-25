@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.3
+
+- **Google Drive: two devices that set up sync at the same moment no longer end up syncing alone.** Google Drive allows several folders with the same name in one place. When two devices attached at the same moment on an empty Drive, each made its own copy of the ensemble's folders, and from then on saw only its own data. A device could also report that the ensemble was deleted at the next launch. Now every copy is read, and new files go to the oldest one. No copy is moved or deleted to merge them (`fe35dc2`).
+- **Google Drive: a device that removed an ensemble can use it again without a relaunch.** Up to 3.2.2, the device kept the IDs of the removed folders, and later calls failed with `fileAccessFailed` until the app was launched again (`fe35dc2`).
+- **On a Drive that 3.2.2 or earlier already split, update every device.** A device on the old version that uses the newer copy gets no changes from updated devices, and uploads its files again at every sync.
+
 ## 3.2.2
 
 - **Mac: no crash when a Google Drive, OneDrive or pCloud sign-in finishes.** The sign-in's completion handler took on main-actor isolation. iOS calls it on the main thread, but macOS calls it from a background queue, so the app trapped as soon as the provider redirected back. The handler now runs on any thread (`d27341c`).

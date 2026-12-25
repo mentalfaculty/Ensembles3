@@ -1803,6 +1803,8 @@ let cloudFS = GoogleDriveCloudFileSystem(authenticator: authenticator)
 
 The authenticator handles token storage (Keychain) and refresh automatically.
 
+Google Drive allows two folders with the same name in one folder. When two devices set up sync at the same moment, each can make its own copy of the ensemble's folders. The backend reads every copy and writes to the oldest one, so the devices still sync with each other.
+
 ## OneDrive
 
 Syncs via the Microsoft Graph API v1.0.

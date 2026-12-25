@@ -24,6 +24,7 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     let testStoreURL2: URL
 
     let testModelURL: URL
+    let ensembleIdentifier: String
 
     // Delegate customization hooks
     var globalIdentifiersBlock: (([NSManagedObject]) -> [String])?
@@ -41,7 +42,13 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     /// `batchSizes`: a merge batch size per entity name, set on this stack's own copy of the
     /// model. It replaces the sizes the test model has.
     /// `modifyModel`: any other change to this stack's own copy of the model.
-    init(rootDirectory: String?, batchSizes: [String: Int]? = nil, modifyModel: ((NSManagedObjectModel) -> Void)? = nil) {
+    /// `cloudFileSystems`: the file systems of device 1 and device 2 (by default two
+    /// `LocalCloudFileSystem`s on one folder). `ensembleIdentifier`: the ensemble's
+    /// name in the cloud.
+    init(rootDirectory: String?, batchSizes: [String: Int]? = nil, modifyModel: ((NSManagedObjectModel) -> Void)? = nil,
+         ensembleIdentifier: String = "com.ensembles.synctest",
+         cloudFileSystems: (any CloudFileSystem, any CloudFileSystem)? = nil) {
+        self.ensembleIdentifier = ensembleIdentifier
         let rootDir = rootDirectory ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("CDESyncTest_\(ProcessInfo.processInfo.globallyUniqueString)")
         try! FileManager.default.createDirectory(atPath: rootDir, withIntermediateDirectories: true)
         self.testRootDirectory = rootDir
@@ -82,12 +89,12 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
         try! FileManager.default.createDirectory(atPath: cloudDir, withIntermediateDirectories: true)
         self.cloudRootDir = cloudDir
 
-        let cloudFS1 = LocalCloudFileSystem(rootDirectory: cloudDir)
+        let cloudFS1: any CloudFileSystem = cloudFileSystems?.0 ?? LocalCloudFileSystem(rootDirectory: cloudDir)
         let edRoot1 = (rootDir as NSString).appendingPathComponent("eventData1")
         self.eventDataRoot1 = edRoot1
 
         let ens1 = CoreDataEnsemble(
-            ensembleIdentifier: "com.ensembles.synctest",
+            ensembleIdentifier: ensembleIdentifier,
             persistentStoreURL: storeURL1,
             persistentStoreOptions: nil,
             managedObjectModelURL: modelURL,
@@ -113,12 +120,12 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
         ctx2.mergePolicy = NSMergePolicy.mergeByPropertyStoreTrump
         self.context2 = ctx2
 
-        let cloudFS2 = LocalCloudFileSystem(rootDirectory: cloudDir)
+        let cloudFS2: any CloudFileSystem = cloudFileSystems?.1 ?? LocalCloudFileSystem(rootDirectory: cloudDir)
         let edRoot2 = (rootDir as NSString).appendingPathComponent("eventData2")
         self.eventDataRoot2 = edRoot2
 
         let ens2 = CoreDataEnsemble(
-            ensembleIdentifier: "com.ensembles.synctest",
+            ensembleIdentifier: ensembleIdentifier,
             persistentStoreURL: storeURL2,
             persistentStoreOptions: nil,
             managedObjectModelURL: modelURL,
@@ -192,17 +199,18 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
 
     /// Dismantles ensemble 1 and makes a new one for the same store, cloud and event data,
     /// as an app launch does. Returns the new ensemble, or nil when the initializer gave
-    /// none (ensemble 1 then stays the dismantled one).
+    /// none (ensemble 1 then stays the dismantled one). `cloudFileSystem`: the new
+    /// launch's file system (by default a `LocalCloudFileSystem` on the stack's folder).
     @discardableResult
-    func reopenEnsemble1() -> CoreDataEnsemble? {
+    func reopenEnsemble1(cloudFileSystem: (any CloudFileSystem)? = nil) -> CoreDataEnsemble? {
         ensemble1.dismantle()
         guard let ens = CoreDataEnsemble(
-            ensembleIdentifier: "com.ensembles.synctest",
+            ensembleIdentifier: ensembleIdentifier,
             persistentStoreURL: testStoreURL1,
             persistentStoreOptions: nil,
             managedObjectModelURL: testModelURL,
             managedObjectModel: model1,
-            cloudFileSystem: LocalCloudFileSystem(rootDirectory: cloudRootDir),
+            cloudFileSystem: cloudFileSystem ?? LocalCloudFileSystem(rootDirectory: cloudRootDir),
             localDataRootDirectoryURL: URL(fileURLWithPath: eventDataRoot1)
         ) else { return nil }
         ens.delegate = self
@@ -308,11 +316,11 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     // MARK: - File System Helpers
 
     func cloudBaselinesDir() -> String {
-        (cloudRootDir as NSString).appendingPathComponent("com.ensembles.synctest/baselines")
+        (cloudRootDir as NSString).appendingPathComponent(ensembleIdentifier + "/baselines")
     }
 
     func cloudEventsDir() -> String {
-        (cloudRootDir as NSString).appendingPathComponent("com.ensembles.synctest/events")
+        (cloudRootDir as NSString).appendingPathComponent(ensembleIdentifier + "/events")
     }
 
     func contentsOfDirectory(atPath path: String) -> [String] {
