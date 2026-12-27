@@ -796,7 +796,7 @@ try await ensemble?.attachPersistentStore(seedPolicy: .mergeAllData)
 
 ## Detaching
 
-Detaching is the reverse of attaching. Call it when the user wants to stop syncing:
+Detaching is the reverse of attaching. It takes this device out of the ensemble:
 
 ```swift
 try await ensemble?.detachPersistentStore()
@@ -804,20 +804,20 @@ try await ensemble?.detachPersistentStore()
 
 Detaching:
 
-1. Unregisters this device from the cloud.
-2. Removes the local event store.
-3. Leaves the user's persistent store untouched — their data is still there, just no longer syncing.
+1. Removes the local event store.
+2. Leaves the user's persistent store untouched — their data is still there, just no longer syncing.
 
 After detaching, the ensemble can be re-attached with `attachPersistentStore()` to resume syncing.
 
-Detaching is for repair, not for a *sync off* switch. To let the user pause syncing, stay attached and stop calling `sync()`: the ensemble keeps capturing saves, and when syncing resumes, the accumulated changes merge with the cloud attribute by attribute, like any other sync. With a container, create it with `autoSyncPolicy: .manual` and call `sync()` yourself while syncing is on; the policy is fixed when the container is created. A device that detaches instead throws away its sync history, and on re-attach its edits to objects the cloud also holds are overwritten by the cloud's values (see *Re-Attaching* below).
+Detaching is for repair, not for a *sync off* switch. To let the user pause syncing, stay attached and stop calling `sync()`: the ensemble keeps capturing saves, and when syncing resumes, the accumulated changes merge with the cloud attribute by attribute, like any other sync. With a container, create it with `autoSyncPolicy: .manual` and call `sync()` yourself while syncing is on; the policy is fixed when the container is created. A device that detaches instead throws away its sync history, including saves it has not uploaded yet, and on re-attach its edits to objects the cloud also holds are overwritten by the cloud's values (see *Re-Attaching* below). If you must detach, sync first.
 
 ## Forced Detaches
 
 In exceptional circumstances, the ensemble may detach itself without being asked:
 
 - **Cloud identity changed** — The user signed out of iCloud or switched accounts. The ensemble can't continue syncing to the wrong account.
-- **Data corruption** — The event store or cloud data is in an irrecoverable state.
+- **Data corruption** — The app was terminated while Ensembles was recording a save, so its record of local changes may be incomplete. This is detected at the next launch.
+- **Hardware identity changed** — The sync data was moved to another device, for example by a restore from a backup.
 - **Registration removed** — Another device (or a cleanup operation) removed this device's registration from the cloud.
 
 When a forced detach occurs, the delegate method `coreDataEnsemble(_:didDetachWithError:)` is called. You should update your UI to reflect the detached state and, if appropriate, offer to re-attach.
@@ -830,6 +830,8 @@ container.didForceDetach = { error in
 }
 ```
 
+A forced detach has the same effect on local changes as an explicit one. Edits and deletions that this device had not uploaded yet, and those made until it attaches again, are lost on re-attach for objects the cloud also holds; new objects survive. A device that has been offline for a while can have many such changes. Syncing often, and soon after a save, keeps that number small. A container attaches again at its next `sync()`, automatic ones included.
+
 ## Re-Attaching
 
 After a detach (forced or explicit), you can re-attach at any time:
@@ -838,7 +840,7 @@ After a detach (forced or explicit), you can re-attach at any time:
 try await ensemble?.attachPersistentStore()
 ```
 
-The attach process runs again from scratch: a new registration is created, the local store is re-imported as a baseline, and syncing resumes. The re-import ranks below the cloud's own history. Objects the cloud does not have are added from the local store, but where both sides hold the same object, the cloud's values win. So an edit made while the device was detached, to an object the cloud also holds, is overwritten on re-attach, and an object deleted on another device in the meantime comes back. Objects created while detached survive. Keep the detached period short, and treat detach as a repair step rather than a way to turn sync off (see *Detaching*).
+The attach process runs again from scratch: a new registration is created, the local store is re-imported as a baseline, and syncing resumes. The re-import ranks below the cloud's own history. Objects the cloud does not have are added from the local store, but where both sides hold the same object, the cloud's values win. So an edit to an object the cloud also holds is overwritten on re-attach if it was made while the device was detached, or was saved before the detach but not uploaded yet. An object deleted on this device in that time comes back, and one deleted on another device while this one was detached can come back. New objects survive, with the default `mergeAllData` seed policy. Keep the detached period short, and treat detach as a repair step rather than a way to turn sync off (see *Detaching*).
 
 \newpage
 
@@ -1120,7 +1122,7 @@ Errors are reported as `EnsembleError` values in the `CDEErrorDomain` domain, an
 - **Transient, self-healing** — network errors (1000–1002), `unexpectedCloudResponse` (1004), `saveOccurredDuringMerge` (207), `saveOccurredDuringAttaching` (206), `cancelled` (101). Ignore them; the next sync trigger retries. Alert the user only if they persist for a long stretch.
 - **Informative, not failures** — `missingDataFiles` (210) appears in `nonCriticalErrorCodes` when events were held back because their data files have not yet arrived. The sync itself succeeded, and the files usually come down on a later sync. Investigate only if it persists across many syncs — that suggests the producing device stopped participating before uploading them.
 - **Configuration problems** — `missingGlobalIdentifierSource` (220), `unknownModelVersion` (204), `unlicensed` (3000). These do not clear on their own; fix the app.
-- **Forced detaches** — `cloudIdentityChanged` (202), `storeUnregistered` (205), `hardwareIdentityChanged` (213), `syncDataWasReset` (2000), `dataCorruptionDetected` (203). The ensemble has detached itself; see *Forced Detaches* in the previous chapter. Containers re-attach automatically on the next sync trigger.
+- **Forced detaches** — `cloudIdentityChanged` (202), `storeUnregistered` (205), `hardwareIdentityChanged` (213), and `dataCorruptionDetected` (203) when it arrives in `didDetachWithError`. The ensemble has detached itself; see *Forced Detaches* in the previous chapter. Containers re-attach automatically on the next sync trigger. When `sync()` itself throws `dataCorruptionDetected`, some sync data could not be read or used, and the device is still attached.
 - **Permanent and recurring** — `corruptEventContent` (222). A cloud event file parsed correctly but its content is invalid (for example, a multipart baseline whose parts contain no changes), and nothing was imported from it. Because the corrupt file remains in the cloud, every sync fails the same way until it is dealt with. This code should be rare; if you see it, contact support with the error text — the remedy is usually a coordinated cloud reset (see *Wiping the Cloud and Starting Fresh*).
 
 \newpage
@@ -1241,7 +1243,9 @@ This is less of a concern if you're using containers, which handle this automati
 
 If the app is terminated abruptly (force quit, crash, system kill), any unsaved changes in your context are lost — that's normal Core Data behavior. But what about events that were recorded in the event store but not yet exported to the cloud?
 
-Those events are safe. They're stored in the event store's SQLite database, which is flushed to disk on each write. The next time the app launches and syncs, those events will be exported normally. No data is lost.
+Recorded events are stored in the event store's SQLite database, and are normally exported the next time the app launches and syncs.
+
+The exception is a termination at the moment a save is being recorded, just after Core Data has written it to your store. In most cases Ensembles detects this at the next launch and detaches with `EnsembleError.dataCorruptionDetected` (203). Your store still holds all its data, but on re-attach the cloud's values win, so edits and deletions this device had not uploaded yet are lost for objects the cloud also holds (see *Re-Attaching* in the chapter on attaching and detaching). If the termination falls in the very short time before Ensembles has noted the save, it is not detected: the device stays attached, the changes in that save are not sent to other devices, and a later merge can undo them on this device too. Syncing soon after saves limits what a detach can lose. Asking for background time before a save made as the app leaves the foreground makes both cases less likely.
 
 ## awakeFromInsert and the Integration Context
 
@@ -2353,7 +2357,7 @@ In debug builds, `.trace` is a good choice. In production, the default `.error` 
 
 ### Forced Detach on Launch
 
-**Cause:** Usually an iCloud account change, or the device's registration was cleaned up by another peer.
+**Cause:** Usually an iCloud account change, the device's registration was removed from the cloud, or the app was terminated while a save was being recorded (203).
 
 **Fix:** Handle the `didDetachWithError` delegate callback (or `didForceDetach` on containers). Offer to re-attach. This is a normal part of the lifecycle — don't treat it as a fatal error.
 
@@ -2383,7 +2387,7 @@ Merge batch sizes do not make a sync faster. They lower memory use, at the cost 
 
 **Fix:** First diagnose: quiesce all writes, enable `.verbose` logging, and run one manual sync. If it succeeds, the app's save timing is the issue. If it still fails, the log will name the real error. To recover the device once the cause is addressed:
 
-1. **Detach and re-attach** (`container.detach()`, then `sync()`). Sync metadata is rebuilt from the cloud, and the local store is re-imported and merged with it. The merge favours the cloud: objects the cloud lacks are added from the local store, but where both hold the same object, the cloud's values win. An edit made while the device was detached is therefore overwritten, and an object deleted elsewhere in the meantime comes back, so keep the detached window short. This is the standard remedy and sufficient for almost every case.
+1. **Detach and re-attach** (`container.detach()`, then `sync()`). Sync metadata is rebuilt from the cloud, and the local store is re-imported and merged with it. The merge favours the cloud: objects the cloud lacks are added from the local store, but where both hold the same object, the cloud's values win. An edit made while the device was detached, or saved before the detach but not uploaded yet, is therefore overwritten, and an object deleted in that time can come back. Sync before you detach if you can, and keep the detached window short. If this device holds objects that the other devices lack, close the store and copy it (with its `-wal` and `-shm` files) before that first sync, because the sync can remove them. This is the standard remedy and sufficient for almost every case.
 2. **Rebuild from the cloud** — if the device's data is just a stale copy of what the cloud already has, detach, delete the local store files and the local event data directory, recreate the stack, and sync. The device comes back as a clone of the cloud. Any local changes that never synced are lost, so reserve this for devices with nothing unique to keep.
 
 Forcing a rebase is not a recovery tool — it compacts history; it does not repair a failing device.
@@ -2562,28 +2566,35 @@ On the first launch after migrating from E2, expect a forced detach with `Ensemb
 
 This is benign — re-attaching captures the current identity and steady state resumes — but if your app reacts to `didDetachWithError` by disabling sync, every migrating user will silently lose sync until they toggle it back on.
 
-Handle it explicitly: catch `cloudIdentityChanged` in `didDetachWithError`, leave sync enabled, and schedule a re-attach (or a `sync()` call, which re-attaches if needed) shortly after.
+Handle it explicitly: catch `cloudIdentityChanged` in `didDetachWithError`, leave sync enabled, and schedule a re-attach (or, with a container, a `sync()` call, which re-attaches if needed) shortly after.
 
 ```swift
 func coreDataEnsemble(
     _ ensemble: CoreDataEnsemble,
     didDetachWithError error: Error
 ) {
-    if let error = error as? EnsembleError, error == .cloudIdentityChanged {
-        // First launch after E2 → E3 migration, or the user genuinely
-        // switched accounts. Re-attach rather than disabling sync.
+    let recoverable: [EnsembleError] = [.cloudIdentityChanged, .hardwareIdentityChanged,
+                                        .dataCorruptionDetected]
+    if let error = error as? EnsembleError, recoverable.contains(error) {
+        // Includes the first launch after E2 → E3 migration (202).
+        // Re-attach rather than disabling sync. 202 also arrives when the user
+        // switched accounts: re-attaching then merges the local data into the
+        // new account.
         Task {
-            try? await Task.sleep(for: .seconds(1))
+            // The attach can fail, for example offline. Before each later sync,
+            // attach again if `ensemble.isAttached` is false.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             try? await ensemble.attachPersistentStore()
         }
         return
     }
-    // Other errors: disable sync and surface to the user.
-    disableSyncInUI()
+    // `storeUnregistered` (205): the cloud data may have been removed on purpose.
+    // Ask the user, or re-attach if your app never resets the cloud.
+    offerToReattachInUI()
 }
 ```
 
-The same pattern is worth applying to `EnsembleError.hardwareIdentityChanged` (213) and `EnsembleError.storeUnregistered` (205) in general, not just during migration. All three are recoverable by re-attaching, and you don't want a transient identity hiccup to permanently disable sync. Errors like `dataCorruptionDetected` do warrant disabling sync until the user intervenes — they indicate state that re-attaching alone won't fix.
+The same applies to `EnsembleError.hardwareIdentityChanged` (213), not just during migration. `EnsembleError.storeUnregistered` (205) can also be recovered by re-attaching, but it is also what a device sees after the cloud data was removed on purpose, and re-attaching then uploads this device's data again. If your app has a reset or replace feature, handle 205 separately (see *Wiping the Cloud and Starting Fresh*). `dataCorruptionDetected` (203), when it arrives in `didDetachWithError`, is also recovered by re-attaching. Do not leave the device detached: edits made until it attaches again are lost for objects the cloud also holds. If the same error keeps coming back after a re-attach, tell the user and investigate.
 
 ### 7. Test Thoroughly
 
