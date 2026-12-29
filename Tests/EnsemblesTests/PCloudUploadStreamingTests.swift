@@ -11,6 +11,8 @@ final class PCloudMockURLProtocol: URLProtocol, @unchecked Sendable {
         case succeed
         case resultCode(Int)
         case cutOffAfter(bytes: Int)
+        /// A proxy's error page that repeats the request URL.
+        case errorPage(status: Int)
     }
 
     private static let lock = NSLock()
@@ -47,6 +49,13 @@ final class PCloudMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         if case .cutOffAfter = behaviour {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        if case .errorPage(let status) = behaviour {
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/html"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("[\"blocked: \(request.url!.absoluteString)\"]".utf8))
+            client?.urlProtocolDidFinishLoading(self)
             return
         }
         let result: Int
@@ -119,6 +128,50 @@ struct PCloudUploadStreamingTests {
         return type.components(separatedBy: "boundary=").dropFirst().first
     }
 
+    @Test("The log of an error page leaves out the query value", arguments: [200, 502])
+    func errorPageLogLeavesOutQuery(status: Int) async throws {
+        PCloudMockURLProtocol.reset(.errorPage(status: status))
+        let fs = makeFileSystem()
+        nonisolated(unsafe) var lines: [String] = []
+        let lock = NSLock()
+        await LogCapture.$observer.withValue({ line, _ in lock.withLock { lines.append(line) } }) {
+            _ = try? await fs.contentsOfDirectory(atPath: "/ens/events")
+        }
+        #expect(lines.contains { $0.contains("access_token=…") })
+        #expect(!lines.contains { $0.contains("test-token") })
+    }
+
+    /// Uses a real connection that is refused, because the mock's errors do not hold the
+    /// URL that `URLSession` adds to a real one.
+    @Test("A network error keeps its code and does not hold the request URL", arguments: ["upload", "list", "download"])
+    func networkErrorHoldsNoURL(operation: String) async throws {
+        let baseURL = URL(string: "http://127.0.0.1:1")!
+        let (fileURL, _) = try writeTestFile(named: "a.cdeevent", size: 100)
+        let fs = PCloudCloudFileSystem(accessToken: "test-token", apiBaseURL: baseURL)
+
+        // Control: the same failure without the backend does hold the URL.
+        let plainError = await #expect(throws: URLError.self) {
+            _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:1/list?access_token=test-token")!)
+        }
+        #expect(try "\(#require(plainError))".contains("test-token"))
+
+        let error = await #expect(throws: URLError.self) {
+            switch operation {
+            case "upload": try await fs.uploadLocalFile(atPath: fileURL.path, toPath: "/ens/events/a.cdeevent")
+            case "list": _ = try await fs.contentsOfDirectory(atPath: "/ens/events")
+            default: try await fs.downloadFile(atPath: "/ens/events/a.cdeevent", toLocalFile: fileURL.path + ".copy")
+            }
+        }
+
+        let unwrapped = try #require(error)
+        #expect(unwrapped.code == plainError?.code)
+        #expect(unwrapped.localizedDescription == plainError?.localizedDescription)
+        #expect(unwrapped.failingURL == nil)
+        for text in ["\(unwrapped)", String(reflecting: unwrapped), "\(unwrapped as NSError)", "\((unwrapped as NSError).userInfo)"] {
+            #expect(!text.contains("test-token") && !text.contains("127.0.0.1"))
+        }
+    }
+
     @Test("A 20 MB upload sends the same bytes as the in-memory body, and leaves no temporary file")
     func largeUploadIsByteIdentical() async throws {
         PCloudMockURLProtocol.reset(.succeed)
@@ -129,9 +182,9 @@ struct PCloudUploadStreamingTests {
         let requests = PCloudMockURLProtocol.requests
         #expect(requests.count == 1)
         let (request, body) = try #require(requests.first)
-        let boundary = try #require(boundary(of: request))
-        #expect(body == legacyBody(fileData: fileData, fileName: "big.cdedata", boundary: boundary))
-        #expect(body.count == fileData.count + legacyBody(fileData: Data(), fileName: "big.cdedata", boundary: boundary).count)
+        let requestBoundary = try #require(boundary(of: request))
+        #expect(body == legacyBody(fileData: fileData, fileName: "big.cdedata", boundary: requestBoundary))
+        #expect(body.count == fileData.count + legacyBody(fileData: Data(), fileName: "big.cdedata", boundary: requestBoundary).count)
 
         let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         #expect(query.contains(URLQueryItem(name: "nopartial", value: "1")))
@@ -147,8 +200,8 @@ struct PCloudUploadStreamingTests {
         let (fileURL, fileData) = try writeTestFile(named: "empty", size: 0)
         try await makeFileSystem().uploadLocalFile(atPath: fileURL.path, toPath: "/ens/empty")
         let (request, body) = try #require(PCloudMockURLProtocol.requests.first)
-        let boundary = try #require(boundary(of: request))
-        #expect(body == legacyBody(fileData: fileData, fileName: "empty", boundary: boundary))
+        let requestBoundary = try #require(boundary(of: request))
+        #expect(body == legacyBody(fileData: fileData, fileName: "empty", boundary: requestBoundary))
         #expect(leftoverBodyFiles().isEmpty)
     }
 

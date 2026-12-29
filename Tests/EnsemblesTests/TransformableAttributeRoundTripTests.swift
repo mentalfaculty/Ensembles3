@@ -51,13 +51,15 @@ final class CDETestCLLocationTransformer: NSSecureUnarchiveFromDataTransformer {
 
 // MARK: - Test helpers
 
+/// These tests do not run on the main thread, so the context has a queue of its own. Use it, and its
+/// objects, inside `performAndWait`.
 private func makeContext() -> NSManagedObjectContext {
     let modelURL = Bundle.module.url(forResource: "CDEStoreModificationEventTestsModel", withExtension: "momd")!
     let model = NSManagedObjectModel(contentsOf: modelURL)!
     let psc = NSPersistentStoreCoordinator(managedObjectModel: model)
     try! psc.addPersistentStore(ofType: NSInMemoryStoreType, configurationName: nil, at: nil, options: nil)
-    let ctx = NSManagedObjectContext(.mainQueue)
-    ctx.persistentStoreCoordinator = psc
+    let ctx = NSManagedObjectContext(.privateQueue)
+    ctx.performAndWait { ctx.persistentStoreCoordinator = psc }
     return ctx
 }
 
@@ -83,25 +85,30 @@ final class TransformableAttributeRoundTripTests {
     ///   2. JSON encode/decode (what the SQLite event store does internally)
     ///   3. Receiver: stored.attributeValue(for: attribute, eventStore:)
     private func roundTrip(propertyName: String, value: Any?, in ctx: NSManagedObjectContext) -> Any? {
-        let obj = insertTransformableContainer(in: ctx)
-        obj.setValue(value, forKey: propertyName)
-        try! ctx.save()
+        nonisolated(unsafe) let value = value
+        nonisolated(unsafe) var result: Any?
+        ctx.performAndWait {
+            let obj = insertTransformableContainer(in: ctx)
+            obj.setValue(value, forKey: propertyName)
+            try! ctx.save()
 
-        let desc = obj.entity.propertiesByName[propertyName]!
-        let pcv = PropertyChangeValue(
-            object: obj,
-            propertyDescription: desc,
-            eventStore: nil,
-            isPreSave: false,
-            storeValues: true
-        )
+            let desc = obj.entity.propertiesByName[propertyName]!
+            let pcv = PropertyChangeValue(
+                object: obj,
+                propertyDescription: desc,
+                eventStore: nil,
+                isPreSave: false,
+                storeValues: true
+            )
 
-        let stored = pcv.toStoredPropertyChange()
-        let json = try! StoredPropertyChange.encode([stored])
-        let restored = try! StoredPropertyChange.decode(from: json)[0]
+            let stored = pcv.toStoredPropertyChange()
+            let json = try! StoredPropertyChange.encode([stored])
+            let restored = try! StoredPropertyChange.decode(from: json)[0]
 
-        let attribute = obj.entity.attributesByName[propertyName]!
-        return restored.attributeValue(for: attribute, eventStore: nil)
+            let attribute = obj.entity.attributesByName[propertyName]!
+            result = restored.attributeValue(for: attribute, eventStore: nil)
+        }
+        return result
     }
 
     @Test("Round-trip with named NSSecureUnarchiveFromDataTransformer subclass preserves String value")
@@ -148,22 +155,23 @@ final class TransformableAttributeRoundTripTests {
 
         let psc = NSPersistentStoreCoordinator(managedObjectModel: model)
         try psc.addPersistentStore(ofType: NSInMemoryStoreType, configurationName: nil, at: nil, options: nil)
-        let ctx = NSManagedObjectContext(.mainQueue)
-        ctx.persistentStoreCoordinator = psc
-
+        let ctx = NSManagedObjectContext(.privateQueue)
         let location = CLLocation(latitude: 59.3293, longitude: 18.0686)
 
-        let obj = NSEntityDescription.insertNewObject(forEntityName: "TransformableContainer", into: ctx)
-        try ctx.obtainPermanentIDs(for: [obj])
-        obj.setValue(location, forKey: "secureCustomTransformerString")
-        try ctx.save()
+        let result: CLLocation? = try ctx.performAndWait {
+            ctx.persistentStoreCoordinator = psc
+            let obj = NSEntityDescription.insertNewObject(forEntityName: "TransformableContainer", into: ctx)
+            try ctx.obtainPermanentIDs(for: [obj])
+            obj.setValue(location, forKey: "secureCustomTransformerString")
+            try ctx.save()
 
-        let desc = obj.entity.propertiesByName["secureCustomTransformerString"]!
-        let pcv = PropertyChangeValue(object: obj, propertyDescription: desc, eventStore: nil, isPreSave: false, storeValues: true)
-        let stored = pcv.toStoredPropertyChange()
-        let json = try StoredPropertyChange.encode([stored])
-        let restored = try StoredPropertyChange.decode(from: json)[0]
-        let result = restored.attributeValue(for: attribute, eventStore: nil) as? CLLocation
+            let desc = obj.entity.propertiesByName["secureCustomTransformerString"]!
+            let pcv = PropertyChangeValue(object: obj, propertyDescription: desc, eventStore: nil, isPreSave: false, storeValues: true)
+            let stored = pcv.toStoredPropertyChange()
+            let json = try StoredPropertyChange.encode([stored])
+            let restored = try StoredPropertyChange.decode(from: json)[0]
+            return restored.attributeValue(for: obj.entity.attributesByName["secureCustomTransformerString"]!, eventStore: nil) as? CLLocation
+        }
 
         #expect(result != nil)
         #expect(result?.coordinate.latitude == 59.3293)

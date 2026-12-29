@@ -32,6 +32,8 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
     var shouldFailMerge = false
     /// Called after a merge save was merged into the device's context, still inside the merge.
     var didMergeBlock: ((CoreDataEnsemble) -> Void)?
+    /// The errors of forced detaches, in the order the delegate got them.
+    var detachErrors: [Error] = []
 
     override convenience init() {
         self.init(rootDirectory: nil)
@@ -173,6 +175,10 @@ final class SyncTestStack: NSObject, CoreDataEnsembleDelegate, @unchecked Sendab
             }
         }
         didMergeBlock?(ensemble)
+    }
+
+    func coreDataEnsemble(_ ensemble: CoreDataEnsemble, didDetachWithError error: Error) {
+        detachErrors.append(error)
     }
 
     func coreDataEnsemble(_ ensemble: CoreDataEnsemble, globalIdentifiersForManagedObjects objects: [NSManagedObject]) -> [String] {

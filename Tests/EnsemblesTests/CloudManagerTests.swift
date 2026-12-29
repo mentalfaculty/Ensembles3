@@ -167,6 +167,10 @@ struct CloudManagerTests {
         try setup.addModEvent(store: storeId, revision: 2, globalCount: 12, timestamp: 0.0)
         try setup.addModEvent(store: "abc", revision: 2, globalCount: 12, timestamp: 0.0)
 
+        // The baseline that covers the outdated events. Nothing is removed unless it is in the cloud.
+        let baseline = try setup.addEvents(type: .baseline, storeId: storeId, globalCounts: [11], revisions: [1]).last!
+        await cloudFS.createFile(atPath: "\(remoteBaselinesDir)/11_\(baseline.uniqueIdentifier)_\(storeId.prefix(8)).cdeevent", data: Data())
+
         let path1 = "\(remoteEventsDir)/12_\(storeId)_2.cdeevent"
         let path2 = "\(remoteEventsDir)/11_\(storeId)_3_1of2.cdeevent"
         let path3 = "\(remoteEventsDir)/11_\(storeId)_3_2of2.cdeevent"

@@ -569,17 +569,39 @@ func coreDataEnsemble(
         // Every entity needs a stable stored identifier, such as a UUID
         // assigned at creation. Do NOT fall back to objectID URIs: they never
         // match across devices, and a store migration or restore changes them
-        // locally, so peers reinterpret existing objects as new ones. Treat a
-        // missing identifier as a model bug, not a fallback case.
-        guard let id = object.value(forKey: "uniqueID") as? String, !id.isEmpty else {
-            fatalError("Missing unique identifier for \(object.entity.name ?? "?")")
-        }
-        return id
+        // locally, so peers reinterpret existing objects as new ones. Do not
+        // invent an identifier here either. For a missing one, return an empty
+        // string: an attach then throws an error that you can handle (see below).
+        return object.value(forKey: "uniqueID") as? String ?? ""
     }
 }
 ```
 
-The framework requires a non-empty identifier for every object. Returning an empty string is a programmer error and will trip a precondition. If you don't have a globalID source configured at all (no delegate method, no `Syncable`, no closure), attach throws `EnsembleError.missingGlobalIdentifierSource`.
+The framework requires a non-empty identifier for every object. If you don't have a globalID source configured at all (no delegate method, no `Syncable`, no closure), attach throws `EnsembleError.missingGlobalIdentifierSource`.
+
+If an object in the store has no identifier when you attach, the attach throws `EnsembleError.invalidGlobalIdentifier` (221). Nothing is uploaded and your store is not changed. The log names the entity and the first object. Give the object an identifier or delete it, then attach again:
+
+```swift
+do {
+    try await ensemble.attachPersistentStore()
+} catch EnsembleError.invalidGlobalIdentifier {
+    try await context.perform {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Note")
+        request.predicate = NSPredicate(format: "uniqueID == nil OR uniqueID == ''")
+        for note in try context.fetch(request) {
+            note.setValue(UUID().uuidString, forKey: "uniqueID")
+        }
+        try context.save()
+    }
+    try await ensemble.attachPersistentStore()
+}
+```
+
+A new random identifier is right only for an object that has never synced. If other devices know the object under an older identifier, a new one makes a duplicate, so restore the old identifier if you can work it out. With a container, `sync()` attaches for you: the error arrives in `didEncounterError`, and again at each later sync until the object is repaired. Call `sync()` yourself after the repair, because a save does not start a sync while the ensemble is detached.
+
+If your delegate or closure returns an empty array for every object of an entity, the attach does not fail, and those objects are left out of sync. Do not use this to exclude an entity: the device can later delete the objects, because no sync data mentions them. Use `CDEIgnoredKey` instead (see *Excluding Entities and Properties*).
+
+When a *save* contains a new object without an identifier, no error is thrown. Returning an empty string for it trips a precondition, and returning an empty array leaves the new objects of that save out of sync. A `Syncable` object without an identifier trips an assertion in a debug build, and in a release build it leaves the new objects of that save out of sync. Set the identifier when you create the object.
 
 ### Identifiers Must Be Unique Per Entity
 
@@ -744,7 +766,7 @@ func coreDataEnsemble(
 ) -> [String]
 ```
 
-Provides global identifiers for cross-device matching. Return a stable, non-empty identifier for every object. The framework no longer generates substitute identifiers — if no source is configured (no delegate method, no `Syncable`, no closure), attach throws `EnsembleError.missingGlobalIdentifierSource`. Empty strings trip a precondition. See the Quick Start chapter for details.
+Provides global identifiers for cross-device matching. Return a stable, non-empty identifier for every object. The framework no longer generates substitute identifiers — if no source is configured (no delegate method, no `Syncable`, no closure), attach throws `EnsembleError.missingGlobalIdentifierSource`. If an object has no identifier, attach throws `EnsembleError.invalidGlobalIdentifier`; an empty string for an object in a save trips a precondition. See the Quick Start chapter for details.
 
 ## Notifications
 
@@ -987,6 +1009,10 @@ let options: SyncOptions = [.forceRebase, .suppressCloudFileDeposition]
 try await ensemble?.sync(options: options)
 ```
 
+A sync with `.suppressCloudFileDeposition` uploads no events, baselines or data files. What the device recorded or rebased stays on the device, and the next sync without the option uploads it. Until the device's baseline is in the cloud, the sync also leaves the older cloud files in place, because other devices still need them. While such files are kept, each sync downloads the older baselines and events and drops them again, so an app that always suppresses uploads pays for them at every sync.
+
+A sync that cannot prepare its files for upload, for example because the disk is full, throws the error that stopped it, often a Cocoa file error. The ensemble stays attached, no outdated files are removed, and the next sync prepares the files again.
+
 ### Choosing When to Rebase
 
 A rebase folds the accumulated events into a new baseline. It keeps the event store and the cloud data small, but it is the most expensive thing a sync can do: the new baseline is uploaded in full, and every other device downloads it. Ensembles decides for itself when a rebase is worthwhile, and for most apps that is the right arrangement. Leave the options alone and it will happen when it should.
@@ -1115,13 +1141,65 @@ if await container.sync() {
 
 If that date is older than you'd expect given your auto-sync policy — say, hours old with a 60-second timer — the device is failing repeatedly, and the errors arriving via `didEncounterError` will tell you why. Most sync errors are transient and clear on the next trigger; a device is only in trouble when the *same* error repeats across many attempts.
 
+## Checking What a Store Has Merged
+
+A successful sync tells you that this device merged what it could. It does not tell you that the cloud was complete. An event file can be missing, a baseline can wait for a data file, or someone can have wiped the cloud and filled it again. For most apps that does not matter, because later syncs sort it out. It matters when your app wants to draw a conclusion from an object that is *not* there: was it deleted on another device, or has it just not arrived?
+
+A `SyncPosition` answers that. It is a point in the shared history: for each store, the last revision included. Read one right after a sync that returned with no error, and keep it. It encodes to JSON as `{"revisions": {"store": 5}}`, and that form stays, so you can store it for as long as you like.
+
+```swift
+// List the objects first, then read the position.
+try await ensemble.sync()
+let objects = identifiersOfAllObjects()
+let position = try await ensemble.syncPosition()
+save(Record(objects: objects, position: position))
+```
+
+Later, perhaps after a restore from a backup, with a new store that has synced with the cloud:
+
+```swift
+try await ensemble.sync()
+if try await ensemble.hasMerged(record.position) {
+    // A listed object that is absent from this store was deleted.
+}
+```
+
+If `hasMerged(_:)` returns `true`, the store has merged every event that the position includes, apart from the limits below. An object that was in the history at that position, and is absent now, was deleted. It says nothing about an object that never got into the history; more about that below. For an empty position, which no ensemble gives, the answer is `false`.
+
+If it returns `false`, remove nothing. An event may still be on its way, or the cloud may be a different one. The last events of another store can also be left out for a while when they change no objects. Sync again later and ask again.
+
+The order in the first example matters, and no other thread should save between the two steps. If you read the position first, an object saved in between is in your list and not in the position, and a store without the object can still reach the position. The parameter `includingOwnSaves` is there for the same reason. It is `true` by default, which counts every save of this store. With `false`, this store counts only up to its last merge, so saves after that merge are left out, also when they are uploaded.
+
+Attaching gives a store a new identifier. A cloud that was wiped and filled again therefore does not reach a position from before, even when it holds the same objects.
+
+Both calls take their turn with attach, sync and detach, as `rebaseMetrics()` does, and throw `disallowedStateChange` if the ensemble is not attached. `syncPosition()` throws the same error if a merge stopped part way, if downloaded changes still wait for a merge, or while a save is being recorded. The store can then hold more than the position could name, and a position that is too old would be dangerous to keep. It can also throw `unknownModelVersion`, `dataCorruptionDetected` or a database error. From this call, `dataCorruptionDetected` does not mean a detach: the ensemble is still attached. After any error, keep the position you have from before, and sync again first. The containers and `SwiftDataEnsemble` have both calls too.
+
+`syncPosition()` also throws `disallowedStateChange` after a save that Ensembles could not record completely, because a read or a write of its own files failed (the disk was full, for example), or because the app gave no global identifiers for the new objects. The same goes for changes that your delegate made in a reparation context during a merge. The store then holds something that is not in the history. The call throws until the store is detached and attached again with `.mergeAllData`, also after a relaunch, and a sync does not help. Other attaches end the error too, but do not record the object: one with `.excludeLocalData`, and one where the app still gives no global identifiers for that entity. Keep the record you have from before. Detaching discards the record of edits that are not uploaded yet, so sync before you detach. If your app has an entity that must not sync, mark it with `CDEIgnoredKey`. Otherwise each save of a new object of that entity has this effect. SwiftData models cannot have that key: keep such models in another store, with its own `ModelContainer`. An attribute value that cannot be archived does not cause this error: it is logged, and the object is in the history without that value.
+
+### Limits of the Answer
+
+A `true` is wrong for this purpose when a listed object was never in the history. The position cannot show that. Objects can be in the store and not in the history in more ways than this list names. For example:
+
+- objects saved while the ensemble was detached, until the next attach imports them;
+- objects that Ensembles did not see being saved. It works from the save notifications of Core Data contexts in your process. So it misses a save made before you create the ensemble or the container, a save by an extension or another process, and objects made with a Core Data batch insert;
+- the new objects of a save, made with a version of Ensembles before 3.3.0, in which one of them had no global identifier. All the new objects of that save can be left out, not only that one;
+- objects of a save that was cut off by a kill or a crash in the very short time before Ensembles noted it. This is never detected: nothing is logged, the ensemble stays attached, and every later position lacks that save;
+- objects that an attach with `.excludeLocalData` left out. They stay in the store until the first full integration, usually when the first data of another device arrives, and that removes them;
+- objects of an entity marked with `CDEIgnoredKey`, or of an entity for which your app gave no global identifiers at the attach;
+- objects of a save that Ensembles could not record, when it could not remember that either: the save was made with a version of Ensembles before 3.3.0, or the disk was so full that the note about it could not be written before the app ended. The errors are logged, and nothing else shows it;
+- objects that your delegate added in a reparation context, when that merge saved to the store and then stopped, or when it completed with a version of Ensembles before 3.3.0 and could not record them.
+
+Because the list is not complete, do not treat a `true` as permission to delete a person's data for good. List only objects of entities that sync, and keep anything you remove recoverable.
+
+The answer is also only as good as the oldest version that rebases among your users' devices. Ensembles 3.2.0 and older, and Ensembles 2, could fold events into a new baseline although an earlier event of the same store was missing. Such a baseline says that it includes the missing event, and `hasMerged(_:)` then returns `true` for it. Ensembles cannot detect that afterwards.
+
 ## Which Errors Matter
 
 Errors are reported as `EnsembleError` values in the `CDEErrorDomain` domain, and their descriptions name the case and code. A rough triage:
 
 - **Transient, self-healing** — network errors (1000–1002), `unexpectedCloudResponse` (1004), `saveOccurredDuringMerge` (207), `saveOccurredDuringAttaching` (206), `cancelled` (101). Ignore them; the next sync trigger retries. Alert the user only if they persist for a long stretch.
 - **Informative, not failures** — `missingDataFiles` (210) appears in `nonCriticalErrorCodes` when events were held back because their data files have not yet arrived. The sync itself succeeded, and the files usually come down on a later sync. Investigate only if it persists across many syncs — that suggests the producing device stopped participating before uploading them.
-- **Configuration problems** — `missingGlobalIdentifierSource` (220), `unknownModelVersion` (204), `unlicensed` (3000). These do not clear on their own; fix the app.
+- **Configuration problems** — `missingGlobalIdentifierSource` (220), `invalidGlobalIdentifier` (221, an object in the store has no identifier), `unknownModelVersion` (204), `unlicensed` (3000). These do not clear on their own; fix the app.
 - **Forced detaches** — `cloudIdentityChanged` (202), `storeUnregistered` (205), `hardwareIdentityChanged` (213), and `dataCorruptionDetected` (203) when it arrives in `didDetachWithError`. The ensemble has detached itself; see *Forced Detaches* in the previous chapter. Containers re-attach automatically on the next sync trigger. When `sync()` itself throws `dataCorruptionDetected`, some sync data could not be read or used, and the device is still attached.
 - **Permanent and recurring** — `corruptEventContent` (222). A cloud event file parsed correctly but its content is invalid (for example, a multipart baseline whose parts contain no changes), and nothing was imported from it. Because the corrupt file remains in the cloud, every sync fails the same way until it is dealt with. This code should be rare; if you see it, contact support with the error text — the remedy is usually a coordinated cloud reset (see *Wiping the Cloud and Starting Fresh*).
 
@@ -1245,7 +1323,7 @@ If the app is terminated abruptly (force quit, crash, system kill), any unsaved 
 
 Recorded events are stored in the event store's SQLite database, and are normally exported the next time the app launches and syncs.
 
-The exception is a termination at the moment a save is being recorded, just after Core Data has written it to your store. In most cases Ensembles detects this at the next launch and detaches with `EnsembleError.dataCorruptionDetected` (203). Your store still holds all its data, but on re-attach the cloud's values win, so edits and deletions this device had not uploaded yet are lost for objects the cloud also holds (see *Re-Attaching* in the chapter on attaching and detaching). If the termination falls in the very short time before Ensembles has noted the save, it is not detected: the device stays attached, the changes in that save are not sent to other devices, and a later merge can undo them on this device too. Syncing soon after saves limits what a detach can lose. Asking for background time before a save made as the app leaves the foreground makes both cases less likely.
+The exception is a termination at the moment a save is being recorded, just after Core Data has written it to your store. In most cases Ensembles detects this at the next launch. If the record of the save was already written, the ensemble stays attached and syncs as normal. Otherwise it detaches with `EnsembleError.dataCorruptionDetected` (203). Your store still holds all its data, but on re-attach the cloud's values win, so edits and deletions this device had not uploaded yet are lost for objects the cloud also holds (see *Re-Attaching* in the chapter on attaching and detaching). If the termination falls in the very short time before Ensembles has noted the save, it is not detected: the device stays attached, the changes in that save are not sent to other devices, and a later merge can undo them on this device too. Syncing soon after saves limits what a detach can lose. Asking for background time before a save made as the app leaves the foreground makes both cases less likely.
 
 ## awakeFromInsert and the Integration Context
 
@@ -1612,6 +1690,12 @@ Example: Device A removes note X from the tag. Device B (which hasn't seen A's r
 
 This strategy biases toward preserving data, which tends to be a good default for user-facing apps.
 
+### Ordered To-Many Relationships
+
+The order of an *ordered* to-many relationship is worked out from the same history on every device, so devices that have seen the same events show the same order. When two devices move, insert or delete objects in the same list before they sync, objects that either device inserted are kept, objects that either device deleted are removed, and the moves are combined save by save. The result can be an order that neither device had. If your app needs one exact order, store a sort key as an attribute and sort by it.
+
+Versions up to 3.2.4 could leave two devices with a different order in such a list, with the same objects in it. The device that has a later version works out the common order at the next change of the list, or at the next full integration. A list that already differed can therefore change its order once without an edit. While one device still has an older version, its order can still differ.
+
 ### To-One Relationships
 
 To-one relationships are resolved the same way as attributes — last writer wins based on causal ordering.
@@ -1899,6 +1983,51 @@ The credentials returned by sign-in are stored in the Keychain, so subsequent la
 
 If your app already manages a Supabase session (e.g. through the official `supabase-swift` SDK), the alternative `SupabaseCloudFileSystem(configuration:accessToken:)` initialiser takes a bearer token directly. In that mode you are responsible for token refresh and for any user-prefixing required by your RLS policy.
 
+## Where the Sign-In Is Kept
+
+The authenticators for Google Drive, OneDrive, pCloud and Supabase keep their tokens in the Keychain, with the system's default attributes. In a macOS app they are in the login keychain. On iOS they can be read only while the device is unlocked.
+
+To use other attributes or another place, write a type that conforms to `CredentialStorage` and pass it to the authenticator:
+
+```swift
+struct MyCredentialStorage: CredentialStorage {
+    func loadCredential(forKey key: String) throws -> Data? { ... }
+    func saveCredential(_ data: Data, forKey key: String) throws { ... }
+    func deleteCredential(forKey key: String) throws { ... }
+}
+
+let authenticator = GoogleDriveAuthenticator(
+    configuration: config,
+    credentialStorage: MyCredentialStorage()
+)
+```
+
+The data holds access and refresh tokens, so keep it as safe as a password. Return `nil` from `loadCredential` only when there is no sign-in, and throw when it can't be read.
+
+If your storage is also the Keychain, use another account name than `"credential"`. Two items with the same service and account are the same item, also when only their accessibility differs, so your attributes would not take effect.
+
+If your app has already shipped with the default storage, its users are signed in there. Read the old sign-in once from `KeychainCredentialStorage()` with the same key, save it in your storage, and when the user signs out, delete it from both places, the old one first. Otherwise those users have to sign in again.
+
+### Not Signed In, or Not Readable
+
+`isAuthorized` is `false` when the user never signed in, and also when the stored sign-in can't be read, for example because the Keychain is locked. `checkAuthorization()` tells the two apart:
+
+```swift
+do {
+    if try authenticator.checkAuthorization() {
+        // Signed in
+    } else {
+        // Show the sign-in button
+    }
+} catch {
+    // There may be a sign-in, but it can't be read now. Try again later.
+}
+```
+
+With `SupabaseAuthenticator`, which is an actor, add `await`.
+
+A sync that needs a sign-in that can't be read fails with the storage's error, not with `authenticationFailure`. With the default storage that is a `KeychainCredentialStorage.KeychainError`. The ensemble stays attached. The next sync reads the storage again, so an app that was launched while the phone was locked can sync after the unlock. There is one exception: when the user cancels the Mac's Keychain password prompt, or the Keychain refuses access, only `checkAuthorization()` reads again, because each try can show the prompt.
+
 ## WebDAV
 
 Syncs via any WebDAV-compatible server — Nextcloud, ownCloud, Synology NAS, or your own.
@@ -2059,7 +2188,7 @@ Let me walk through each:
 
 **`fileExists(atPath:)`** — Returns a `FileExistence` value indicating whether a file or directory exists at the given path. Paths are relative to the ensemble's root directory.
 
-There is also one optional method, `confirmFileExists(atPath:)`, whose default implementation simply calls `fileExists(atPath:)`. Ensembles uses it for checks with drastic consequences, such as the per-sync registration check that detects a reset cloud, and the check that a file missing from a directory listing is really absent before a device removes the files of its own unfinished upload. A file that is not there is an answer, not an error: return `exists == false` for your server's "not found" (such as HTTP 404), and throw only when the server could not be asked or did not answer. If your backend answers `fileExists` from a local cache of remote state, implement `confirmFileExists` to ask the server directly; if `fileExists` is already authoritative, ignore it. One caveat for wrapper backends that delegate to another file system: forward `confirmFileExists` to the wrapped backend's `confirmFileExists` explicitly, as the built-in Encrypted and Zip wrappers do — the default cannot see through a wrapper.
+There is also one optional method, `confirmFileExists(atPath:)`, whose default implementation simply calls `fileExists(atPath:)`. Ensembles uses it for checks with drastic consequences, such as the per-sync registration check that detects a reset cloud, the check that a file missing from a directory listing is really absent before a device removes the files of its own unfinished upload, and the check that a device's baseline is in the cloud before the device removes the older files that the baseline replaces. (If that last check throws, the sync removes nothing, logs a warning and goes on.) A file that is not there is an answer, not an error: return `exists == false` for your server's "not found" (such as HTTP 404), and throw only when the server could not be asked or did not answer. If your backend answers `fileExists` from a local cache of remote state, implement `confirmFileExists` to ask the server directly; if `fileExists` is already authoritative, ignore it. One caveat for wrapper backends that delegate to another file system: forward `confirmFileExists` to the wrapped backend's `confirmFileExists` explicitly, as the built-in Encrypted and Zip wrappers do — the default cannot see through a wrapper.
 
 **`createDirectory(atPath:)`** — Creates a directory at the given path. Should be idempotent — creating an existing directory is not an error.
 
@@ -2191,6 +2320,8 @@ let unreadable = try await cloudFS.unreadableVaults(for: [currentVault])
 // Delete an old vault
 try await cloudFS.deleteVault(oldVault)
 ```
+
+> **Warning:** "Unreadable" means only that no vault you pass matches. The result can hold a vault that another device uses with a different password, or, in a shared folder or bucket, another person's vault. Pass every password that is still in use, and ask the user before you delete a vault from the result.
 
 ## Password Management
 

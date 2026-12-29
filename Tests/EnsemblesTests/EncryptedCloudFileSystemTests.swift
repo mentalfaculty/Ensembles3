@@ -2,7 +2,7 @@ import Testing
 import Foundation
 @_spi(Testing) import Ensembles
 import EnsemblesMemory
-import EnsemblesEncrypted
+@_spi(Testing) import EnsemblesEncrypted
 
 @Suite("EncryptedCloudFileSystem")
 struct EncryptedCloudFileSystemTests {
@@ -24,6 +24,38 @@ struct EncryptedCloudFileSystemTests {
         let path = tempFile(name)
         try Data(content.utf8).write(to: URL(fileURLWithPath: path))
         return path
+    }
+
+    // MARK: - Temporary Folder
+
+    /// The app or the system can empty the temporary directory while the file system lives.
+    @Test("Transfers work after the temporary folder was removed", arguments: [false, true])
+    func temporaryFolderRemoved(batch: Bool) async throws {
+        let info = try #require(VaultInfo(password: "test"))
+        let fileSystem = EncryptedCloudFileSystem(cloudFileSystem: MemoryCloudFileSystem(), vaultInfo: info)
+        let first = try writeLocalFile("first", name: "first")
+        let second = try writeLocalFile("second", name: "second")
+        let remote = ["data/first", "data/second"]
+        let results = [tempFile("result1"), tempFile("result2")]
+
+        try FileManager.default.removeItem(atPath: fileSystem.tempDirPath)
+        if batch {
+            try await fileSystem.uploadLocalFiles(atPaths: [first, second], toPaths: remote)
+        } else {
+            try await fileSystem.uploadLocalFile(atPath: first, toPath: remote[0])
+            try await fileSystem.uploadLocalFile(atPath: second, toPath: remote[1])
+        }
+
+        try FileManager.default.removeItem(atPath: fileSystem.tempDirPath)
+        if batch {
+            try await fileSystem.downloadFiles(atPaths: remote, toLocalFiles: results)
+        } else {
+            try await fileSystem.downloadFile(atPath: remote[0], toLocalFile: results[0])
+            try await fileSystem.downloadFile(atPath: remote[1], toLocalFile: results[1])
+        }
+
+        #expect(try results.map { try String(contentsOfFile: $0, encoding: .utf8) } == ["first", "second"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fileSystem.tempDirPath).isEmpty)
     }
 
     // MARK: - Confirmed Existence Forwarding

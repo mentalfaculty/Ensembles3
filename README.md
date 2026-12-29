@@ -157,6 +157,7 @@ A merge is one save by default, so the store never holds part of a merge. For a 
 - **Delegate** — Implement `CoreDataEnsembleDelegate` to merge save notifications into your main context, handle forced detaches, provide global identifiers for deduplication, and repair data before merge saves.
 - **Suspend/Resume** — On iOS, call `suspendSync()` from a background task's expiration handler to pause an in-progress sync. Call `resumeSync()` when the app gets time again. The sync resumes from where it left off rather than restarting.
 - **Cancel** — Call `cancelSync()` to stop the in-progress sync at its next checkpoint, and any sync already queued behind it, for a Cancel button. Each pending `sync()` throws `EnsembleError.cancelled`, completed work is kept, and the ensemble stays attached.
+- **Sync Position** — `syncPosition()` says how far a store has come in the shared history, and `hasMerged(_:)` whether a store has merged at least that. Use them to tell an object that was deleted on another device from one that has not arrived. Read "Checking What a Store Has Merged" in the Manual first; the answer has limits.
 - **Detach** — `detachPersistentStore()` removes local sync data. The persistent store itself is not affected.
 
 ## Installation
@@ -274,7 +275,7 @@ Each backend handles authentication differently. Backends that communicate via R
 
 ### Authenticator-Based Backends (Google Drive, OneDrive, pCloud, Supabase)
 
-These backends include a companion `*Authenticator` class that handles sign-in (OAuth for Google Drive / OneDrive / pCloud, email + password for Supabase), stores tokens in the Keychain, and (for Google Drive / OneDrive / Supabase) automatically refreshes expired tokens. pCloud tokens do not expire.
+These backends include a companion `*Authenticator` class that handles sign-in (OAuth for Google Drive / OneDrive / pCloud, email + password for Supabase), stores tokens in the Keychain, and (for Google Drive / OneDrive / Supabase) automatically refreshes expired tokens. pCloud tokens do not expire. To keep the tokens somewhere else, pass your own `CredentialStorage` to the authenticator.
 
 ```swift
 // Example: pCloud
