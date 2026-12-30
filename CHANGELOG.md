@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.3.1
+
+In short:
+
+1. **Update every device.** A save that an app makes at the moment a merge finishes could stay on one device, with no error, in every version from 3.0.0 to 3.3.0.
+2. **This version stops new cases.** It also stops the file that such a device uploaded at every sync. Saves that an earlier version already held back are not repaired yet.
+3. **No format changes and no API changes.** Devices on this version and on earlier versions sync together.
+
+The details:
+
+- **A save that an app makes while a merge finishes is no longer held back.** A merge and a save of the app at the same moment could get the same number in the device's history. Only one event is uploaded for each number, and in every case seen it was the merge. The save then never reached the other devices, and no error was reported. All versions from 3.0.0 to 3.3.0 are affected. It was found by random test runs of an app that saves during syncs: 19 times in 2,880 runs with 3.3.0, and 0 times in 3,000 runs with this change. A merge now checks the number and completes its event in one step. When a save took the number first, the merge is done again in the same sync, as for any save during a merge (`e645339`).
+- **A device that holds a held-back save no longer uploads a file at every sync.** In all earlier versions such a device uploaded one file at every sync, and each other device stored one more copy of an event and removed the file again. That used the network at every sync and made the history on the other devices grow, until the next baseline. This version stops these uploads, and a device on this version does not store an event that it already holds (`7eee4e8`). Not covered: the uploads stop only when the device that holds the save has this version. While it does not, a device on an earlier version still stores the copies; a device on this version does not. Copies that a device stored before stay in its history until the next baseline.
+- **Update every device.** A device on 3.3.0 or earlier can still hold back a save.
+- **Not repaired by this version: a save that an earlier version already held back.** 3.3.1 does not send it, and reports no error for it. Its changes stay on the device that made them, and no other device has them. A later change of an object that such a save inserted is sent, but other devices do not have the object and leave the change out. When another device makes a new baseline, which Ensembles does from time to time as the history grows, the held-back changes are removed from the device that made them too: an object that the save inserted is deleted there, and a value that it set goes back to the value of the other devices. This is the same as in 3.3.0. A later version will try to send such saves again. No API tells whether a device holds such a save.
+- No cloud, file or event store format changes. Devices on this version and on earlier versions sync together.
+
 ## 3.3.0
 
 In short:
